@@ -24,9 +24,14 @@ export const DOCX_MAGIC = Buffer.from('PK\u0003\u0004', 'latin1');
 // break. (pandoc renames a name that starts with "_", Word's hidden bookmarks: Word names start with a letter.)
 export const PAGE_BREAK_BOOKMARK = 'export_page_break_';
 
+// The two paragraph styles wordSource gives a block the page keeps whole (CSS break-inside: avoid: a timeline's
+// step, a card, a callout), in turn, so keepTogether sees where one block ends and the next begins.
+export const KEPT_STYLES = Object.freeze(['Kept Together', 'Kept Together Next']);
+
 export const WORD_LIMITS = Object.freeze({
   // wordSource runs in the page and can't import: the bookmark it names each new page's part with.
   pageBreakBookmark: PAGE_BREAK_BOOKMARK,
+  keptStyles: KEPT_STYLES,
   // A picture's size in the file, in CSS pixels (pandoc reads them at 96 per inch): at most the text width of a
   // Letter or A4 page with pandoc's 1-inch margins (6.3 in) and its text height (9 in).
   maxWidth: 600,
@@ -156,6 +161,20 @@ export function wordSource(limits) {
       block.setAttribute('data-export-dir', direction(block));
     }
   }
+  // A block of text the page keeps whole (its CSS break-inside: avoid: a timeline's step, a card, a callout), no
+  // taller than a page: its paragraphs are kept on one page in Word too (keepTogether). Each block takes the other of
+  // the two styles from the block before it. A table row, a code block, a heading, a list item and a picture are
+  // kept whole by Word's own rules; a picture inside the block stays one of its paragraphs.
+  let kept = 0;
+  for (const element of root.querySelectorAll('*')) {
+    if (element.closest('[data-export-hidden], [data-export-picture], [data-export-kept]')) continue;
+    if (getComputedStyle(element).breakInside !== 'avoid') continue;
+    if (element.matches('table, thead, tbody, tr, td, th, pre, li, h1, h2, h3, h4, h5, h6, .katex, .katex-display')) continue;
+    // A picture inside (a callout's icon, a card's chart) is captured on its own and kept with the block's text.
+    if (element.getBoundingClientRect().height > limits.maxHeight) continue;
+    element.setAttribute('data-export-kept', limits.keptStyles[kept % 2]);
+    kept += 1;
+  }
   // A part the page starts on a new page (its CSS break-before: an answer key): pandoc writes the element's id as a
   // bookmark before its first paragraph, and pageBreaks starts that paragraph on a new page.
   let breaks = 0;
@@ -168,7 +187,7 @@ export function wordSource(limits) {
   }
 
   const copy = root.cloneNode(true);
-  const MARKS = ['data-export-hidden', 'data-export-picture', 'data-export-dir', 'data-export-break'];
+  const MARKS = ['data-export-hidden', 'data-export-picture', 'data-export-dir', 'data-export-break', 'data-export-kept'];
   for (const element of root.querySelectorAll(MARKS.map((name) => `[${name}]`).join(', '))) {
     for (const name of MARKS) element.removeAttribute(name);
   }
@@ -177,6 +196,14 @@ export function wordSource(limits) {
     element.removeAttribute('data-export-break');
   }
   copy.querySelectorAll('[data-export-hidden], script, style, link, noscript, template').forEach((e) => e.remove());
+  // pandoc reads a div's data-custom-style as the Word style of the paragraphs in it.
+  for (const element of copy.querySelectorAll('[data-export-kept]')) {
+    const wrapper = document.createElement('div');
+    wrapper.setAttribute('data-custom-style', element.getAttribute('data-export-kept'));
+    element.removeAttribute('data-export-kept');
+    element.replaceWith(wrapper);
+    wrapper.append(element);
+  }
   // dir="auto" is the browser's to resolve: pandoc keeps it on a heading, where it outweighs the direction the
   // heading's wrapper sets below, and Word then sets an Arabic title left to right. The wrappers carry it instead.
   for (const element of copy.querySelectorAll('[dir]')) {
@@ -232,6 +259,29 @@ export async function wordPictures(page, pictures, timeout) {
     captured.push({ name, bytes });
   }
   return captured;
+}
+
+/**
+ * Each block wordSource styled KEPT_STYLES on one page: every paragraph of it but its last is kept with the next
+ * (<w:keepNext />), and each is kept whole (<w:keepLines />), as the print page keeps the block whole. The style ids
+ * are pandoc's: the names without spaces. A block's last paragraph is the one the next paragraph's style differs from
+ * (the next block has the other style). Only pandoc's own markup is read.
+ * @param {string} xml word/document.xml as pandoc wrote it
+ * @returns {string}
+ */
+export function keepTogether(xml) {
+  const ids = KEPT_STYLES.map((name) => name.replaceAll(' ', ''));
+  const styleOf = (paragraph) => /<w:pStyle w:val="([^"]*)" \/>/.exec(paragraph.split('</w:pPr>')[0])?.[1] ?? null;
+  const parts = xml.split(/(?=<w:p>|<w:p )/);
+  return parts.map((part, n) => {
+    const style = styleOf(part);
+    if (!ids.includes(style)) return part;
+    const tag = `<w:pStyle w:val="${style}" />`;
+    // The split starts every part after the first at a paragraph: the next part is the next paragraph.
+    const next = parts[n + 1];
+    const keep = next && styleOf(next) === style ? '<w:keepNext /><w:keepLines />' : '<w:keepLines />';
+    return part.replace(tag, `${tag}${keep}`);
+  }).join('');
 }
 
 /**
@@ -310,6 +360,96 @@ export function pageBreaks(xml) {
   // Then our bookmarks go: each start tag is unique by its id, and so is its end.
   for (const [tag, id] of marks) out = out.replace(tag, '').replace(`<w:bookmarkEnd w:id="${id}" />`, '');
   return out;
+}
+
+// The Word file's look, as close to the chat as Word allows (ops I-1313; Soami, 2026-11-29: "preserve the way it
+// looks on the actual chat screen"). The chat's font, Geist, is not on a student's computer: the file names Arial,
+// the sans face every Word, Pages, Google Docs and LibreOffice has. Body text 11 pt in near-black, headings bold in
+// the same colour (pandoc's are blue serif), code on a light grey panel in a monospace face, kept on one page.
+export const WORD_LOOK = Object.freeze({
+  font: 'Arial',
+  codeFont: 'Courier New',
+  text: '171717',
+  muted: '525252',
+  codeFill: 'F5F5F5',
+  // Half-points, as OOXML sizes text.
+  bodySize: 22,
+  codeSize: 18,
+  headingSizes: Object.freeze({ Heading1: 34, Heading2: 30, Heading3: 26, Heading4: 24, Heading5: 22, Heading6: 22 }),
+});
+
+/** One style of styles.xml by id: its whole element, or null. */
+function styleElement(xml, id) {
+  const match = new RegExp(`<w:style [^>]*w:styleId="${id}"[^>]*>[\\s\\S]*?</w:style>`).exec(xml);
+  return match ? match[0] : null;
+}
+
+/** A style's run properties replaced by `rPr` (added when it has none). */
+function withRunProps(style, rPr) {
+  if (/<w:rPr>[\s\S]*?<\/w:rPr>/.test(style)) return style.replace(/<w:rPr>[\s\S]*?<\/w:rPr>/, rPr);
+  return style.replace('</w:style>', `${rPr}</w:style>`);
+}
+
+/** A style's paragraph properties with `props` added after its own (made when it has none). */
+function withParagraphProps(style, props) {
+  if (style.includes('</w:pPr>')) return style.replace('</w:pPr>', `${props}</w:pPr>`);
+  if (/<w:pPr\s*\/>/.test(style)) return style.replace(/<w:pPr\s*\/>/, `<w:pPr>${props}</w:pPr>`);
+  return style.replace(/(<w:rPr>|<\/w:style>)/, `<w:pPr>${props}</w:pPr>$1`);
+}
+
+/**
+ * pandoc's styles.xml restyled to WORD_LOOK: the default font and size, headings bold near-black in the body font,
+ * links in the chat's link blue, code in a monospace face on a grey panel and never split across pages. Only
+ * pandoc's own style elements are rewritten; a style a later pandoc no longer writes is left as it is.
+ * @param {string} xml word/styles.xml of pandoc's reference document
+ * @returns {string}
+ */
+export function chatLookStyles(xml) {
+  const L = WORD_LOOK;
+  const fonts = (face) => `<w:rFonts w:ascii="${face}" w:hAnsi="${face}" w:cs="${face}" w:eastAsiaTheme="minorEastAsia" />`;
+  let out = xml.replace(
+    /<w:rPrDefault>\s*<w:rPr>[\s\S]*?<\/w:rPr>\s*<\/w:rPrDefault>/,
+    (block) => block
+      .replace(/<w:rFonts [^>]*\/>/, fonts(L.font))
+      .replace(/<w:sz w:val="\d+" \/>/, `<w:sz w:val="${L.bodySize}" />`)
+      .replace(/<w:szCs w:val="\d+" \/>/, `<w:szCs w:val="${L.bodySize}" />`)
+      .replace('</w:rPr>', `<w:color w:val="${L.text}" /></w:rPr>`),
+  );
+  const restyle = (id, change) => {
+    const style = styleElement(out, id);
+    if (style) out = out.replace(style, change(style));
+  };
+  for (const [id, size] of Object.entries(L.headingSizes)) {
+    restyle(id, (style) => withRunProps(style,
+      `<w:rPr>${fonts(L.font)}<w:b /><w:bCs /><w:color w:val="${L.text}" /><w:sz w:val="${size}" /><w:szCs w:val="${size}" /></w:rPr>`));
+  }
+  for (const id of ['Title', 'TitleChar']) {
+    restyle(id, (style) => withRunProps(style,
+      `<w:rPr>${fonts(L.font)}<w:b /><w:bCs /><w:color w:val="${L.text}" /><w:sz w:val="40" /><w:szCs w:val="40" /></w:rPr>`));
+  }
+  restyle('Title', (style) => style.replace('<w:jc w:val="center" />', ''));
+  restyle('Hyperlink', (style) => withRunProps(style, '<w:rPr><w:color w:val="1D4ED8" /><w:u w:val="single" /></w:rPr>'));
+  restyle('SourceCode', (style) => withParagraphProps(style,
+    `<w:keepLines /><w:shd w:val="clear" w:color="auto" w:fill="${L.codeFill}" /><w:spacing w:before="120" w:after="120" />`));
+  restyle('VerbatimChar', (style) => withRunProps(style,
+    `<w:rPr>${fonts(L.codeFont)}<w:sz w:val="${L.codeSize}" /><w:szCs w:val="${L.codeSize}" /></w:rPr>`));
+  for (const id of ['Caption', 'ImageCaption', 'TableCaption']) {
+    restyle(id, (style) => withRunProps(style, `<w:rPr><w:color w:val="${L.muted}" /><w:sz w:val="18" /></w:rPr>`));
+  }
+  return out;
+}
+
+/**
+ * Every table row of word/document.xml kept on one page (<w:cantSplit />): a row cut by a page's foot, its cell's
+ * text half on each page, is what a student called a cut. A row taller than a page still breaks: Word breaks it
+ * itself. pandoc writes a header row's <w:trPr> (its repeat on each page, <w:tblHeader />); a body row has none.
+ * @param {string} xml word/document.xml as pandoc wrote it
+ * @returns {string}
+ */
+export function unsplitRows(xml) {
+  return xml
+    .replace(/<w:tr>(?!\s*<w:trPr>)/g, '<w:tr><w:trPr><w:cantSplit /></w:trPr>')
+    .replace(/<w:tr>(\s*)<w:trPr>(?![\s\S]{0,40}<w:cantSplit)/g, '<w:tr>$1<w:trPr><w:cantSplit />');
 }
 
 const WORKER_URL = new URL('./export-docx-worker.mjs', import.meta.url);
