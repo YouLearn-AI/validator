@@ -311,6 +311,9 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
    * starts); `left`: pictures left out of it. */
   async function wordFile(page, language, remaining) {
     if (!word) throw new ExportFailed('word', 'word_unavailable');
+    // The Word file holds what the PDF prints: the page's print styles apply (a hidden answer shown, a tab strip and
+    // a control left out), as they do when Chrome prints the PDF.
+    await page.emulateMedia({ media: 'print' });
     let source;
     try {
       source = await page.evaluate(wordSource, WORD_LIMITS);

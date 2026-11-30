@@ -21,7 +21,8 @@ import { GuardedBrowser } from '../guarded-browser.mjs';
 import { startEgressProxy, trustedOriginKeys } from '../egress-guard.mjs';
 import { createExportApp, documentProblem } from '../export-app.mjs';
 import {
-  DOCX_MAGIC, DOCX_TYPE, pageBreaks, PAGE_BREAK_BOOKMARK, rightToLeftTables, WordConverter, WordFailed,
+  chatLookStyles, DOCX_MAGIC, DOCX_TYPE, keepTogether, pageBreaks, PAGE_BREAK_BOOKMARK, rightToLeftTables, unsplitRows, WORD_LOOK,
+  WordConverter, WordFailed,
 } from '../export-docx.mjs';
 import {
   createExportRenderer, exportRequestAllowed, ExportBusy, ExportFailed, ExportTimeout, printOrigin, printPageUrl,
@@ -918,6 +919,31 @@ describe('WordConverter (pandoc in a worker thread)', { timeout: 60_000 }, () =>
     }
   });
 
+  test('the file looks like the chat: sans text, near-black bold headings, code on a grey panel, rows kept on a page', async () => {
+    // Soami, 2026-11-29: "preserve the way it looks on the actual chat screen". pandoc's own look was a serif body,
+    // blue headings and code as plain lines; a table row could split across two pages.
+    const table = '<table><thead><tr><th>Term</th><th>Meaning</th></tr></thead>'
+      + '<tbody><tr><td>Osmosis</td><td>Water moves across a membrane.</td></tr></tbody></table>';
+    const word = new WordConverter();
+    try {
+      const { docx } = await word.convert({ html: `<h2>Cells</h2><pre><code>x = 1</code></pre>${table}`, pictures: [], language: 'en' }, 30_000);
+      const files = unzipSync(new Uint8Array(docx));
+      const styles = strFromU8(files['word/styles.xml']);
+      const xml = strFromU8(files['word/document.xml']);
+      const style = (id) => new RegExp(`<w:style [^>]*w:styleId="${id}"[^>]*>[\\s\\S]*?</w:style>`).exec(styles)?.[0] ?? '';
+      assert.ok(styles.includes(`<w:rFonts w:ascii="${WORD_LOOK.font}"`), 'the body font');
+      assert.ok(style('Heading2').includes(`<w:color w:val="${WORD_LOOK.text}" />`) && style('Heading2').includes('<w:b />'));
+      assert.ok(!style('Heading2').includes('accent1'), 'no theme blue');
+      assert.ok(style('SourceCode').includes(`w:fill="${WORD_LOOK.codeFill}"`) && style('SourceCode').includes('<w:keepLines />'));
+      const rows = xml.match(/<w:tr>[\s\S]*?<\/w:tr>/g) ?? [];
+      assert.equal(rows.length, 2);
+      assert.ok(rows.every((row) => row.includes('<w:cantSplit />')), 'no row splits across pages');
+      assert.ok(rows[0].includes('<w:tblHeader'), 'the header repeats on each page');
+    } finally {
+      await word.close();
+    }
+  });
+
   test('a conversion past its time ends the worker with WordFailed; the next one starts a new worker', async () => {
     const word = new WordConverter();
     try {
@@ -927,6 +953,31 @@ describe('WordConverter (pandoc in a worker thread)', { timeout: 60_000 }, () =>
     } finally {
       await word.close();
     }
+  });
+});
+
+describe('unsplitRows, chatLookStyles and keepTogether', () => {
+  test('the paragraphs of a kept block stay with the next one of the same block; its last is only kept whole', () => {
+    const p = (style, text) => `<w:p><w:pPr><w:pStyle w:val="${style}" /></w:pPr><w:r><w:t>${text}</w:t></w:r></w:p>`;
+    const xml = `${p('KeptTogether', '1793')}${p('KeptTogether', 'Terror')}${p('KeptTogetherNext', '1794')}${p('BodyText', 'x')}`;
+    assert.equal(keepTogether(xml),
+      p('KeptTogether', '1793').replace('" />', '" /><w:keepNext /><w:keepLines />')
+      + p('KeptTogether', 'Terror').replace('" />', '" /><w:keepLines />')
+      + p('KeptTogetherNext', '1794').replace('" />', '" /><w:keepLines />')
+      + p('BodyText', 'x'));
+  });
+
+  test('every row gets cantSplit once, a header row beside its repeat mark', () => {
+    const xml = '<w:tbl><w:tr><w:trPr><w:tblHeader w:val="on" /></w:trPr><w:tc /></w:tr><w:tr><w:tc /></w:tr></w:tbl>';
+    const once = unsplitRows(xml);
+    assert.equal(once, '<w:tbl><w:tr><w:trPr><w:cantSplit /><w:tblHeader w:val="on" /></w:trPr><w:tc /></w:tr>'
+      + '<w:tr><w:trPr><w:cantSplit /></w:trPr><w:tc /></w:tr></w:tbl>');
+    assert.equal(unsplitRows(once), once);
+  });
+
+  test('a style pandoc no longer writes is left as it is', () => {
+    const styles = '<w:styles><w:style w:styleId="Other" w:type="paragraph"><w:name w:val="x" /></w:style></w:styles>';
+    assert.equal(chatLookStyles(styles), styles);
   });
 });
 
