@@ -277,7 +277,8 @@ export function keepTogether(xml) {
     const style = styleOf(part);
     if (!ids.includes(style)) return part;
     const tag = `<w:pStyle w:val="${style}" />`;
-    const next = parts.slice(n + 1).find((p) => p.startsWith('<w:p>') || p.startsWith('<w:p '));
+    // The split starts every part after the first at a paragraph: the next part is the next paragraph.
+    const next = parts[n + 1];
     const keep = next && styleOf(next) === style ? '<w:keepNext /><w:keepLines />' : '<w:keepLines />';
     return part.replace(tag, `${tag}${keep}`);
   }).join('');

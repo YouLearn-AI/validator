@@ -942,10 +942,12 @@ describe('WordConverter (pandoc in a worker thread)', { timeout: 60_000 }, () =>
       const styles = strFromU8(files['word/styles.xml']);
       const xml = strFromU8(files['word/document.xml']);
       const style = (id) => new RegExp(`<w:style [^>]*w:styleId="${id}"[^>]*>[\\s\\S]*?</w:style>`).exec(styles)?.[0] ?? '';
-      assert.ok(styles.includes(`<w:rFonts w:ascii="${WORD_LOOK.font}"`), 'the body font');
+      const defaults = /<w:rPrDefault>[\s\S]*?<\/w:rPrDefault>/.exec(styles)?.[0] ?? '';
+      assert.ok(defaults.includes(`<w:rFonts w:ascii="${WORD_LOOK.font}"`), 'the body font');
       assert.ok(style('Heading2').includes(`<w:color w:val="${WORD_LOOK.text}" />`) && style('Heading2').includes('<w:b />'));
       assert.ok(!style('Heading2').includes('accent1'), 'no theme blue');
       assert.ok(style('SourceCode').includes(`w:fill="${WORD_LOOK.codeFill}"`) && style('SourceCode').includes('<w:keepLines />'));
+      assert.ok(xml.includes('<w:pStyle w:val="SourceCode" />'), 'the code paragraph takes the grey panel');
       const rows = xml.match(/<w:tr>[\s\S]*?<\/w:tr>/g) ?? [];
       assert.equal(rows.length, 2);
       assert.ok(rows.every((row) => row.includes('<w:cantSplit />')), 'no row splits across pages');

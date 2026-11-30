@@ -24,15 +24,18 @@ const REFERENCE = 'styles.docx';
 const TABLE_BORDERS = `<w:tblBorders>${['top', 'left', 'bottom', 'right', 'insideH', 'insideV']
   .map((side) => `<w:${side} w:val="single" w:sz="4" w:space="0" w:color="BFBFBF" />`).join('')}</w:tblBorders>`;
 
-/** pandoc's own reference document with TABLE_BORDERS in its "Table" style and the chat's look (chatLookStyles);
- * null (pandoc's own is used) if a pandoc version no longer has that style in that shape. Made once per worker. */
+/** pandoc's own reference document with TABLE_BORDERS in its "Table" style and the chat's look (chatLookStyles),
+ * each where pandoc's styles have the shape it looks for; null (pandoc's own is used) when neither applies. Made once
+ * per worker. */
 async function referenceDoc() {
   const base = await convert({ from: 'html', to: 'docx', 'output-file': BASE }, '<p></p>', {});
   const files = unzipSync(new Uint8Array(await base.files[BASE].arrayBuffer()));
   const styles = strFromU8(files['word/styles.xml']);
+  // The grid goes in when pandoc's "Table" style has the shape it looks for; the chat's look goes in either way.
   const bordered = styles.replace(/(<w:style [^>]*w:styleId="Table"[^>]*>[\s\S]*?<w:tblInd [^>]*\/>)/, `$1${TABLE_BORDERS}`);
-  if (bordered === styles) return null;
-  files['word/styles.xml'] = strToU8(chatLookStyles(bordered));
+  const styled = chatLookStyles(bordered);
+  if (styled === styles) return null;
+  files['word/styles.xml'] = strToU8(styled);
   return new Blob([zipSync(files)]);
 }
 const reference = referenceDoc().catch(() => null);
