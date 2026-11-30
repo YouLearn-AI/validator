@@ -164,13 +164,14 @@ export function wordSource(limits) {
   // A block of text the page keeps whole (its CSS break-inside: avoid: a timeline's step, a card, a callout), no
   // taller than a page: its paragraphs are kept on one page in Word too (keepTogether). Each block takes the other of
   // the two styles from the block before it. A table row, a code block, a heading, a list item and a picture are
-  // kept whole by Word's own rules.
+  // kept whole by Word's own rules; a picture inside the block stays one of its paragraphs.
   let kept = 0;
   for (const element of root.querySelectorAll('*')) {
     if (element.closest('[data-export-hidden], [data-export-picture], [data-export-kept]')) continue;
     if (getComputedStyle(element).breakInside !== 'avoid') continue;
     if (element.matches('table, thead, tbody, tr, td, th, pre, li, h1, h2, h3, h4, h5, h6, .katex, .katex-display')) continue;
-    if (element.querySelector(PICTURES) || element.getBoundingClientRect().height > limits.maxHeight) continue;
+    // A picture inside (a callout's icon, a card's chart) is captured on its own and kept with the block's text.
+    if (element.getBoundingClientRect().height > limits.maxHeight) continue;
     element.setAttribute('data-export-kept', limits.keptStyles[kept % 2]);
     kept += 1;
   }

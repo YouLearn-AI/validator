@@ -230,6 +230,10 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
           return route.fulfill({ response }).catch(() => {});
         });
         const page = await context.newPage();
+        // The page is drawn as it prints, from the start: its print styles apply while it draws (every tab's panel
+        // shown, so a chart in one has a width to draw at; a tab strip left out), and the Word file reads the same
+        // page the PDF prints.
+        await page.emulateMedia({ media: 'print' });
         stage = 'load';
         await page.goto(printPageUrl(printUrl, language), { waitUntil: 'domcontentloaded', timeout: o.gotoTimeoutMs });
         await page.waitForFunction(
@@ -311,9 +315,6 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
    * starts); `left`: pictures left out of it. */
   async function wordFile(page, language, remaining) {
     if (!word) throw new ExportFailed('word', 'word_unavailable');
-    // The Word file holds what the PDF prints: the page's print styles apply (a hidden answer shown, a tab strip and
-    // a control left out), as they do when Chrome prints the PDF.
-    await page.emulateMedia({ media: 'print' });
     let source;
     try {
       source = await page.evaluate(wordSource, WORD_LIMITS);

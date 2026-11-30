@@ -595,6 +595,17 @@ describe('export renderer in Chromium', { timeout: 180_000 }, () => {
     assert.ok(lines.every((l) => !l.includes('Photosynthesis') && !l.includes('Sunlight')));
   });
 
+  test('the page draws in print media, so its print styles apply while it draws (a chart in a tab has a width)', async () => {
+    // Codex review 1 (ops I-1313): drawn in screen media, a chart in a hidden tab panel had no width, never drew,
+    // and the page waited out its deadline before printing.
+    const doc = { title: 'Media', outputs: [{ kind: 'answer', title: null, chunks: [{ type: 'fixture-media', content: '' }] }] };
+    for (const format of ['pdf', 'docx']) {
+      const result = await renderer('/export-print', collectingLog().log)(doc, format);
+      const text = format === 'pdf' ? await pdfText(result.file, ' ') : docxParts(result.file).xml;
+      assert.ok(text.includes('Drawn in print media'), `${format}: ${text.slice(0, 200)}`);
+    }
+  });
+
   test('an Arabic answer: every paragraph is in the PDF text, right to left', async () => {
     const { log, lines } = collectingLog();
     const doc = {
