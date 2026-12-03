@@ -14,11 +14,11 @@
 # bundles (node_modules/playwright-core/browsers.json), run the test suite against the same version first, with
 # CHROMIUM_EXECUTABLE_PATH set to Chrome for Testing's headless shell for your platform (ops I-1343: Playwright
 # 1.64.1 bundles 156 and passes on 157.0.8103.38 and 157.0.8103.50; ops I-1865: and on 158.0.8127.36; ops
-# I-2225: and on 158.0.8127.88).
+# I-2225: and on 158.0.8127.88; ops I-2840: and on 158.0.8127.107).
 set -eu
 
-VERSION=158.0.8127.88
-SHA256=63401333cc587645bfaeea7f0c90958b327d249251e23954a47f30112ca23d5b
+VERSION=158.0.8127.107
+SHA256=a471489f6d63a8bf235009d2a74f4465e9adff3c79eb8620602775a284b999af
 
 zip=/tmp/chrome-headless-shell-linux64.zip
 apt-get update
