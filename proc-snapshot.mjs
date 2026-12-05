@@ -15,7 +15,7 @@ const USER_HZ = 100;
 const MAX_LISTED = 12;
 // The read gives up well inside the 2000 ms the services wait before they exit (check-server.mjs,
 // video-server.mjs): a stalled disk is one of the things the line is for.
-export const READ_DEADLINE_MS = 1_000;
+const READ_DEADLINE_MS = 1_000;
 const PRESSURES = ['cpu', 'io', 'memory'];
 // The names the image's programs run under (/proc/<pid>/comm: the executable's file name cut to 15 characters):
 // Chrome for Testing's headless shell, the only program in its zip (install-chrome-headless-shell.sh; Playwright
@@ -38,7 +38,7 @@ export class ProcReadTimeout extends Error {
  * @returns {{ pid: number, name: string, state: string, ppid: number, majflt: number, cpuMs: number,
  *   threads: number } | null}
  */
-export function parseStat(text) {
+function parseStat(text) {
   const open = text.indexOf('(');
   const close = text.lastIndexOf(')');
   if (open < 0 || close < open) return null;
@@ -59,7 +59,7 @@ export function parseStat(text) {
 }
 
 /** Every process below `rootPid` (children, their children, ...) in pid order, or null without a process table. */
-export async function processesUnder(rootPid, { procRoot = '/proc', readdir = fsReaddir, readFile = fsReadFile } = {}) {
+async function processesUnder(rootPid, { procRoot = '/proc', readdir = fsReaddir, readFile = fsReadFile } = {}) {
   let entries;
   try {
     entries = await readdir(procRoot);
