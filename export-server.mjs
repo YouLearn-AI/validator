@@ -14,7 +14,12 @@ import { GuardedBrowser } from './guarded-browser.mjs';
 import { listenWhenReady } from './check-app.mjs';
 import { createExportApp } from './export-app.mjs';
 import { WordConverter } from './export-docx.mjs';
-import { createExportRenderer, ExportFailed, printOrigin } from './export-renderer.mjs';
+import { createExportRenderer, ExportFailed, exportGuardOptions, printOrigin } from './export-renderer.mjs';
+import { configureNodeInternalTls } from './tls-policy.mjs';
+
+// Playwright's route.fetch() in export-renderer.mjs only fetches EXPORT_PRINT_URL's
+// own origin from Node; enforce TLS 1.3 + X25519MLKEM768 on that internal client.
+configureNodeInternalTls({ strictPq: true });
 
 const printUrl = process.env.EXPORT_PRINT_URL || '';
 const origin = printOrigin(printUrl);
@@ -25,8 +30,8 @@ if (!origin) {
   // eslint-disable-next-line no-console
   console.error('[EXPORT] EXPORT_PRINT_URL must be https on port 443, or on this machine: every export is refused');
 }
-const trusted = origin?.loopback ? [{ host: origin.host, port: origin.port }] : [];
-if (trusted.length) {
+const guard = exportGuardOptions(origin);
+if (guard.trusted.length) {
   // eslint-disable-next-line no-console
   console.warn('[EXPORT] the print page is on this machine: its origin alone skips the egress address check');
 }
@@ -36,7 +41,7 @@ if (trusted.length) {
 // refusals name no host.
 const browser = new GuardedBrowser({
   killable: true,
-  guard: { logHosts: false, trusted, httpsOnly: true },
+  guard,
   onStuckLaunch: () => {
     // eslint-disable-next-line no-console
     console.error('[EXPORT] restarting the instance: Chromium did not start');
