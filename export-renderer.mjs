@@ -81,6 +81,19 @@ export function printOrigin(url) {
   return { origin: parsed.origin, host: parsed.hostname, port, loopback, reachable };
 }
 
+/**
+ * Egress guard options for the export service's print origin.
+ * A loopback print page (local dev) skips the public-address check for its exact
+ * host and port; a remote HTTPS:443 print page enforces TLS 1.3 + X25519MLKEM768
+ * on its egress tunnel while keeping external HTTPS image hosts compatible with
+ * browser defaults.
+ */
+export function exportGuardOptions(origin) {
+  const trusted = origin?.loopback ? [{ host: origin.host, port: origin.port }] : [];
+  const strictTls = origin?.reachable && !origin.loopback ? [{ host: origin.host, port: origin.port }] : [];
+  return { logHosts: false, trusted, httpsOnly: true, strictTls, requirePq: true };
+}
+
 /** The print page for one language: EXPORT_PRINT_URL/<language>, English for anything that is not a tag. */
 export function printPageUrl(printUrl, language) {
   const url = new URL(String(printUrl));

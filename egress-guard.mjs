@@ -32,6 +32,11 @@ import dns from 'node:dns/promises';
 import http from 'node:http';
 import net from 'node:net';
 import ipaddr from 'ipaddr.js';
+import {
+  inspectServerHandshake,
+  MAX_HANDSHAKE_BUFFER_BYTES,
+  serverHelloRefusal,
+} from './tls-policy.mjs';
 
 const METADATA_HOSTS = new Set(['metadata', 'metadata.google.internal']);
 const METADATA_ADDRESSES = new Set(['169.254.169.254', 'fd00:ec2::254']);
@@ -199,6 +204,12 @@ function originKey(host, port) {
   return `${String(host).toLowerCase().replace(/^\[|\]$/g, '')}:${Number(port)}`;
 }
 
+// Trailing DNS dots name the same host (RFC 1034); strip them so FQDN form
+// (`internal.test.`) cannot bypass a strict-TLS origin rule.
+function strictOriginKey(host, port) {
+  return `${String(host).toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')}:${Number(port)}`;
+}
+
 // Connect to one of the checked addresses (Node tries each in turn, both
 // families, as Chromium would), then check the address the socket reached
 // before any byte is sent. A trusted origin (trustedOriginKeys) is connected
@@ -254,6 +265,105 @@ function statusFor(error) {
   return error instanceof UrlRefused ? 403 : 502;
 }
 
+// Gates upstream -> client bytes on a strict-TLS CONNECT tunnel until a real
+// TLS 1.3 (and optionally X25519MLKEM768) ServerHello is verified, then pipes.
+function pipeStrictTlsUpstream(upstream, clientSocket, { requirePq, onRefuse }) {
+  let buffered = Buffer.alloc(0);
+  let seenHrr = false;
+  let allowCcs = false;
+  let settled = false;
+
+  const cleanup = () => {
+    upstream.off('data', onData);
+    upstream.off('end', onEnd);
+    upstream.off('close', onClose);
+  };
+
+  const fail = (reason) => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    onRefuse(reason);
+    upstream.destroy();
+    clientSocket.destroy();
+  };
+
+  const onClose = () => {
+    settled = true;
+    cleanup();
+  };
+
+  const onEnd = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    clientSocket.destroy();
+  };
+
+  const onData = (chunk) => {
+    if (settled) return;
+    buffered = buffered.length === 0 ? chunk : Buffer.concat([buffered, chunk]);
+
+    while (buffered.length > 0) {
+      const result = inspectServerHandshake(buffered, { allowChangeCipherSpec: allowCcs });
+      if (result.status === 'incomplete') {
+        if (buffered.length > MAX_HANDSHAKE_BUFFER_BYTES) fail('tls_handshake');
+        return;
+      }
+      if (result.status === 'invalid') {
+        fail(result.reason);
+        return;
+      }
+      if (result.status === 'alert') {
+        settled = true;
+        cleanup();
+        if (!clientSocket.destroyed) clientSocket.end(buffered.subarray(0, result.bytesConsumed));
+        upstream.destroy();
+        return;
+      }
+      if (result.status === 'ccs') {
+        if (!clientSocket.destroyed) clientSocket.write(buffered.subarray(0, result.bytesConsumed));
+        buffered = buffered.subarray(result.bytesConsumed);
+        allowCcs = false;
+        continue;
+      }
+      const refusal = serverHelloRefusal(result, { requirePq });
+      if (refusal) {
+        fail(refusal);
+        return;
+      }
+      if (result.isHelloRetryRequest) {
+        if (seenHrr) {
+          fail('tls_handshake');
+          return;
+        }
+        seenHrr = true;
+        allowCcs = true;
+        if (!clientSocket.destroyed) clientSocket.write(buffered.subarray(0, result.bytesConsumed));
+        buffered = buffered.subarray(result.bytesConsumed);
+        continue;
+      }
+      settled = true;
+      upstream.pause();
+      cleanup();
+      if (clientSocket.destroyed) {
+        buffered = Buffer.alloc(0);
+        upstream.destroy();
+        return;
+      }
+      clientSocket.write(buffered);
+      buffered = Buffer.alloc(0);
+      upstream.pipe(clientSocket);
+      upstream.resume();
+      return;
+    }
+  };
+
+  upstream.on('data', onData);
+  upstream.once('end', onEnd);
+  upstream.once('close', onClose);
+}
+
 /**
  * Start the egress proxy on 127.0.0.1 (a free port). Chromium sends it
  * absolute-form requests for http:// and CONNECT for https:// and WebSockets.
@@ -264,13 +374,25 @@ function statusFor(error) {
  * print page only). `httpsOnly` (the export service): only what a print needs,
  * HTTPS on port 443 (images and the public print page); plain http and every
  * other port are refused before any lookup, except a trusted origin.
+ * `strictTls`: exact internal origins (host + port) whose CONNECT tunnels must
+ * negotiate TLS 1.3 (and X25519MLKEM768 when `requirePq` is true); other hosts
+ * are piped unchanged so arbitrary external URLs keep compatibility.
  * @returns {Promise<{ server: http.Server, url: string, port: number, refusals: () => number, close: () => Promise<void> }>}
  */
 export async function startEgressProxy({
-  lookup = defaultLookup, connect = defaultConnect, log = console, logHosts = true, trusted = [], httpsOnly = false,
+  lookup = defaultLookup,
+  connect = defaultConnect,
+  log = console,
+  logHosts = true,
+  trusted = [],
+  httpsOnly = false,
+  strictTls = [],
+  requirePq = true,
 } = {}) {
   const deps = { lookup, connect, log, logHosts, trusted: trustedOriginKeys(trusted) };
+  const strictTlsKeys = new Set([...strictTls].map(({ host, port }) => strictOriginKey(host, port)));
   const isTrusted = (host, port) => deps.trusted.has(originKey(host, port));
+  const isStrictTls = (host, port) => strictTlsKeys.has(strictOriginKey(host, port));
   let refusals = 0;
   const counted = (error) => {
     if (error instanceof UrlRefused) refusals += 1;
@@ -293,7 +415,11 @@ export async function startEgressProxy({
       return;
     }
     const port = Number(target.port || 80);
-    if (target.protocol !== 'http:' || (httpsOnly && !isTrusted(target.hostname, port))) {
+    if (
+      target.protocol !== 'http:'
+      || isStrictTls(target.hostname, port)
+      || (httpsOnly && !isTrusted(target.hostname, port))
+    ) {
       counted(refuse('scheme', target.hostname, log, logHosts));
       res.writeHead(403).end();
       return;
@@ -378,7 +504,14 @@ export async function startEgressProxy({
     clientSocket.setTimeout(PROXY_SOCKET_IDLE_MS, () => clientSocket.destroy());
     clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
     if (head && head.length) upstream.write(head);
-    upstream.pipe(clientSocket);
+    if (isStrictTls(target.host, target.port)) {
+      pipeStrictTlsUpstream(upstream, clientSocket, {
+        requirePq,
+        onRefuse: (reason) => counted(refuse(reason, target.host, log, logHosts)),
+      });
+    } else {
+      upstream.pipe(clientSocket);
+    }
     clientSocket.pipe(upstream);
   }
 

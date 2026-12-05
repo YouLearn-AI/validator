@@ -25,6 +25,11 @@ ENV CHROMIUM_EXECUTABLE_PATH=/opt/chrome-headless-shell-linux64/chrome-headless-
 # Copy application code
 COPY . .
 
+# Enforce TLS 1.3 minimum for Node.js outbound HTTPS clients and verify the base image's OpenSSL 3.5
+# defaults to X25519MLKEM768 first in ClientHello supported_groups and key_share.
+ENV NODE_OPTIONS=--tls-min-v1.3
+RUN node --input-type=module -e "import { verifyRuntimePqTls } from './tls-policy.mjs'; const r = await verifyRuntimePqTls({ requireMinTls13Default: true }); console.log('[TLS] verified', JSON.stringify({ openssl: r.openssl, minVersion: r.defaultMinVersion, firstGroup: '0x' + r.defaultClientHello.groups[0].toString(16) }));"
+
 # Chromium's sandbox is on (guarded-browser.mjs) and refuses to run as root, so
 # the service runs as the image's unprivileged `node` user (ops I-602). On Linux
 # the sandbox needs user namespaces: Cloud Run's second-generation environment.
