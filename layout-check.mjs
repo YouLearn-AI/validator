@@ -23,11 +23,14 @@
 // into a log line. One check at a time per instance; a hard deadline ends a check that runs too long.
 
 import { createHash } from 'node:crypto';
+import {
+  createConcurrencyGate, DEFAULT_SERVER_CONCURRENCY, MAX_SERVER_CONCURRENCY, parseMaxConcurrency,
+} from './concurrency-gate.mjs';
 import { errorCode } from './request-errors.mjs';
 import { AVOID, PREFER, pickControl, sanitizeTarget } from './video-renderer.mjs';
 
-export const DEFAULT_CHECK_SERVER_CONCURRENCY = 2;
-export const MAX_CHECK_SERVER_CONCURRENCY = 4;
+export const DEFAULT_CHECK_SERVER_CONCURRENCY = DEFAULT_SERVER_CONCURRENCY;
+export const MAX_CHECK_SERVER_CONCURRENCY = MAX_SERVER_CONCURRENCY;
 
 export const CHECK_DEFAULTS = Object.freeze({
   widths: Object.freeze([390, 1280]),
@@ -78,63 +81,7 @@ export const CHECK_DEFAULTS = Object.freeze({
 export function parseCheckMaxConcurrency(raw, fallback = DEFAULT_CHECK_SERVER_CONCURRENCY, {
   log = console, max = MAX_CHECK_SERVER_CONCURRENCY,
 } = {}) {
-  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
-  const text = String(raw).trim();
-  if (/^[1-9]\d*$/.test(text)) {
-    const parsed = Number.parseInt(text, 10);
-    if (Number.isSafeInteger(parsed) && parsed >= 1) {
-      if (parsed > max) {
-        log.warn(`[CHECK_LAYOUT] clamping max concurrency from ${parsed} to ${max}`);
-        return max;
-      }
-      return parsed;
-    }
-  }
-  log.warn(`[CHECK_LAYOUT] ignoring invalid max concurrency; using default=${fallback}`);
-  return fallback;
-}
-
-function createConcurrencyGate(limit) {
-  let active = 0;
-  let resettingCount = 0;
-  const drainWaiters = new Set();
-  const notifyDrain = () => {
-    for (const check of [...drainWaiters]) check();
-  };
-  return {
-    tryAcquire() {
-      if (resettingCount > 0 || active >= limit) return false;
-      active += 1;
-      return true;
-    },
-    release() {
-      if (active > 0) active -= 1;
-      notifyDrain();
-    },
-    async beginReset(waitMs) {
-      resettingCount += 1;
-      notifyDrain();
-      if (active <= resettingCount) return;
-      await new Promise((resolve) => {
-        let timer;
-        const done = () => {
-          if (active > resettingCount) return;
-          clearTimeout(timer);
-          drainWaiters.delete(done);
-          resolve();
-        };
-        timer = setTimeout(() => {
-          drainWaiters.delete(done);
-          resolve();
-        }, Math.max(0, waitMs));
-        drainWaiters.add(done);
-      });
-    },
-    endReset() {
-      if (resettingCount > 0) resettingCount -= 1;
-      notifyDrain();
-    },
-  };
+  return parseMaxConcurrency(raw, fallback, { log, tag: 'CHECK_LAYOUT', max });
 }
 
 // Finding types in the order they are sent and numbered: what students notice first.
@@ -1054,16 +1001,18 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
         controller.abort();
         // Close the contexts within the teardown budget; a context that won't close (a page stuck in a loop holds
         // its renderer) ends with Chromium, and the next check launches a new one.
-        const until = Date.now() + o.teardownMs;
-        const closed = await within(Promise.all(contexts.map((c) => c.close().catch(() => {}))), o.teardownMs)
+        const teardownUntil = Date.now() + o.teardownMs;
+        const closeBudgetMs = slots.active > 1 ? Math.floor(o.teardownMs / 2) : o.teardownMs;
+        const closeUntil = Date.now() + closeBudgetMs;
+        const closed = await within(Promise.all(contexts.map((c) => c.close().catch(() => {}))), closeBudgetMs)
           .then(() => true, () => false);
         // Every width's task, not the first to fail: one stuck in newContext needs the reset too.
-        const ended = await within(Promise.allSettled(tasks), Math.max(0, until - Date.now()))
+        const ended = await within(Promise.allSettled(tasks), Math.max(0, closeUntil - Date.now()))
           .then(() => true, () => false);
         if (!closed || !ended) {
           log.warn(`[CHECK_LAYOUT] teardown stalled (closed=${closed} ended=${ended}); resetting the browser`);
           try {
-            await slots.beginReset(o.teardownMs);
+            await slots.beginReset(Math.max(0, teardownUntil - Date.now()));
             await guardedBrowser.reset().catch(() => {});
           } finally {
             slots.endReset();

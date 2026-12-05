@@ -66,16 +66,31 @@ describe('layout-check adaptive early-exit and concurrency helpers (no browser)'
     let contextCalls = 0;
     let releaseHealthy;
     const healthyGate = new Promise((resolve) => { releaseHealthy = resolve; });
+    let markDraining;
+    const enteredDrain = new Promise((resolve) => { markDraining = resolve; });
+    const log = {
+      info() {},
+      error() {},
+      log() {},
+      warn(msg) {
+        if (String(msg).includes('teardown stalled')) {
+          events.push('drain_started');
+          markDraining();
+        }
+      },
+    };
     const fakeBrowser = {
       running: () => true,
       browser: async () => ({}),
       async newContext() {
         contextCalls += 1;
         if (contextCalls === 1) {
-          // Stalled check: never resolves newContext so teardown stalls past teardownMs.
-          return new Promise(() => {});
+          return {
+            addInitScript: async () => {},
+            newPage: async () => { throw new Error('stalled_page'); },
+            close: () => new Promise(() => {}),
+          };
         }
-        // Healthy check: wait until the stalled check hits teardown, then fail fast cleanly to release its slot.
         await healthyGate;
         events.push('healthy_done');
         throw new Error('healthy_complete');
@@ -85,19 +100,19 @@ describe('layout-check adaptive early-exit and concurrency helpers (no browser)'
       },
     };
     const check = createLayoutChecker(fakeBrowser, {
-      options: { maxConcurrency: 2, deadlineMs: 80, teardownMs: 250 },
-      log: silent,
+      options: { maxConcurrency: 2, deadlineMs: 2000, teardownMs: 500 },
+      log,
     });
-    const stalled = check({ html: page('<p>stalled</p>'), widths: [390] });
-    const healthy = check({ html: page('<p>healthy</p>'), widths: [390] }).catch(() => {});
-    // Once stalled enters teardown and starts waiting for drain, new checks are refused with CheckBusy.
-    await new Promise((resolve) => setTimeout(resolve, 160));
+    const stalled = check({ html: page('<p>stalled</p>'), widths: [390] }).catch((err) => err);
+    const healthy = check({ html: page('<p>healthy</p>'), widths: [390] }).catch((err) => err);
+    // Wait deterministically until the stalled check's teardown logs and enters slots.beginReset().
+    await enteredDrain;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(events, ['drain_started'], 'reset must wait while the healthy check is still active');
     await assert.rejects(check({ html: page('<p>third</p>'), widths: [390] }), CheckBusy);
     releaseHealthy();
-    const res = await stalled;
-    await healthy;
-    assert.equal(res.status, 'timed_out');
-    assert.deepEqual(events, ['healthy_done', 'browser_reset']);
+    await Promise.all([stalled, healthy]);
+    assert.deepEqual(events, ['drain_started', 'healthy_done', 'browser_reset']);
   });
 
   test('createLayoutChecker rejects invalid maxConcurrency and earlyExitSettled options', () => {

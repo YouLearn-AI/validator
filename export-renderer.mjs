@@ -19,6 +19,9 @@
 // time per instance; a hard deadline ends a render that runs too long. Logs hold codes, counts and times only,
 // never the outputs' text, titles or a URL.
 
+import {
+  createConcurrencyGate, DEFAULT_SERVER_CONCURRENCY, MAX_SERVER_CONCURRENCY, parseMaxConcurrency,
+} from './concurrency-gate.mjs';
 import { errorCode } from './request-errors.mjs';
 import {
   DOCX_TYPE, WORD_LIMITS, WordFailed, wordPictures, wordSource,
@@ -30,8 +33,9 @@ export const EXPORT_FORMATS = Object.freeze({
   docx: Object.freeze({ type: DOCX_TYPE }),
 });
 
-export const DEFAULT_EXPORT_SERVER_CONCURRENCY = 2;
-export const MAX_EXPORT_SERVER_CONCURRENCY = 4;
+export const DEFAULT_EXPORT_SERVER_CONCURRENCY = DEFAULT_SERVER_CONCURRENCY;
+export const MAX_EXPORT_SERVER_CONCURRENCY = MAX_SERVER_CONCURRENCY;
+export { parseMaxConcurrency };
 
 export const EXPORT_DEFAULTS = Object.freeze({
   // A4 less the margins below, in CSS pixels (96 per inch): 182 mm wide.
@@ -178,71 +182,7 @@ const STRIPPED_CACHE_HEADERS = new Set([
   'proxy-authorization',
 ]);
 
-/** Parse a positive-integer concurrency env var, clamping to max and falling back safely when unset or invalid. */
-export function parseMaxConcurrency(raw, fallback = DEFAULT_EXPORT_SERVER_CONCURRENCY, {
-  log = console, tag = 'EXPORT', max = MAX_EXPORT_SERVER_CONCURRENCY,
-} = {}) {
-  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
-  const text = String(raw).trim();
-  if (/^[1-9]\d*$/.test(text)) {
-    const parsed = Number.parseInt(text, 10);
-    if (Number.isSafeInteger(parsed) && parsed >= 1) {
-      if (parsed > max) {
-        log.warn(`[${tag}] clamping max concurrency from ${parsed} to ${max}`);
-        return max;
-      }
-      return parsed;
-    }
-  }
-  log.warn(`[${tag}] ignoring invalid max concurrency; using default=${fallback}`);
-  return fallback;
-}
 
-function createConcurrencyGate(limit) {
-  let active = 0;
-  let resettingCount = 0;
-  const drainWaiters = new Set();
-  const notifyDrain = () => {
-    for (const check of [...drainWaiters]) check();
-  };
-  return {
-    tryAcquire() {
-      if (resettingCount > 0 || active >= limit) return false;
-      active += 1;
-      return true;
-    },
-    release() {
-      if (active > 0) active -= 1;
-      notifyDrain();
-    },
-    async beginReset(waitMs) {
-      resettingCount += 1;
-      notifyDrain();
-      if (active <= resettingCount) return;
-      await new Promise((resolve) => {
-        let timer;
-        const done = () => {
-          if (active > resettingCount) return;
-          clearTimeout(timer);
-          drainWaiters.delete(done);
-          resolve();
-        };
-        timer = setTimeout(() => {
-          drainWaiters.delete(done);
-          resolve();
-        }, Math.max(0, waitMs));
-        drainWaiters.add(done);
-      });
-    },
-    endReset() {
-      if (resettingCount > 0) resettingCount -= 1;
-      notifyDrain();
-    },
-    get active() {
-      return active;
-    },
-  };
-}
 
 function headerValue(headers, name) {
   const target = name.toLowerCase();
@@ -601,12 +541,15 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
         // export launches a new one. A deadline that passed while the context was still opening has no context to
         // close yet: the work closes it when it opens (above), and the renderer waits for that here, so the next
         // export never runs beside it; a context that is still not open, or not closed, by then ends with Chromium too.
-        const closed = await within(context ? context.close() : Promise.allSettled([work]), o.teardownMs)
+        // Keep close + sibling-drain within o.teardownMs so worst-case deadline + teardown + reset stays under 120 s.
+        const teardownUntil = Date.now() + o.teardownMs;
+        const closeBudgetMs = slots.active > 1 ? Math.floor(o.teardownMs / 2) : o.teardownMs;
+        const closed = await within(context ? context.close() : Promise.allSettled([work]), closeBudgetMs)
           .then(() => true, () => false);
         if (!closed) {
           log.warn('[EXPORT] teardown stalled; resetting the browser');
           try {
-            await slots.beginReset(o.teardownMs);
+            await slots.beginReset(Math.max(0, teardownUntil - Date.now()));
             await guardedBrowser.reset().catch(() => {});
           } finally {
             slots.endReset();
