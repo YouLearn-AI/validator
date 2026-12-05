@@ -4,7 +4,7 @@ import http from 'node:http';
 import { GuardedBrowser } from '../guarded-browser.mjs';
 import { createCheckApp } from '../check-app.mjs';
 import {
-  CheckBusy, createLayoutChecker, isSampleSettled, parseCheckMaxConcurrency, sanitizeSample,
+  CheckBusy, CheckFailed, createLayoutChecker, isSampleSettled, parseCheckMaxConcurrency, sanitizeSample,
 } from '../layout-check.mjs';
 
 const silent = { info() {}, warn() {}, error() {}, log() {} };
@@ -111,7 +111,9 @@ describe('layout-check adaptive early-exit and concurrency helpers (no browser)'
     assert.deepEqual(events, ['drain_started'], 'reset must wait while the healthy check is still active');
     await assert.rejects(check({ html: page('<p>third</p>'), widths: [390] }), CheckBusy);
     releaseHealthy();
-    await Promise.all([stalled, healthy]);
+    const [stalledErr, healthyErr] = await Promise.all([stalled, healthy]);
+    assert.ok(stalledErr instanceof CheckFailed, String(stalledErr));
+    assert.ok(healthyErr instanceof CheckFailed, String(healthyErr));
     assert.deepEqual(events, ['drain_started', 'healthy_done', 'browser_reset']);
   });
 

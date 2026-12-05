@@ -20,7 +20,8 @@
 // never the outputs' text, titles or a URL.
 
 import {
-  createConcurrencyGate, DEFAULT_SERVER_CONCURRENCY, MAX_SERVER_CONCURRENCY, parseMaxConcurrency,
+  createConcurrencyGate, DEFAULT_SERVER_CONCURRENCY, MAX_SERVER_CONCURRENCY,
+  parseMaxConcurrency as parseSharedMaxConcurrency,
 } from './concurrency-gate.mjs';
 import { errorCode } from './request-errors.mjs';
 import {
@@ -35,7 +36,13 @@ export const EXPORT_FORMATS = Object.freeze({
 
 export const DEFAULT_EXPORT_SERVER_CONCURRENCY = DEFAULT_SERVER_CONCURRENCY;
 export const MAX_EXPORT_SERVER_CONCURRENCY = MAX_SERVER_CONCURRENCY;
-export { parseMaxConcurrency };
+
+/** Parse a positive-integer concurrency env var for export-server, defaulting its log tag to EXPORT. */
+export function parseMaxConcurrency(raw, fallback = DEFAULT_EXPORT_SERVER_CONCURRENCY, {
+  log = console, tag = 'EXPORT', max = MAX_EXPORT_SERVER_CONCURRENCY,
+} = {}) {
+  return parseSharedMaxConcurrency(raw, fallback, { log, tag, max });
+}
 
 export const EXPORT_DEFAULTS = Object.freeze({
   // A4 less the margins below, in CSS pixels (96 per inch): 182 mm wide.
