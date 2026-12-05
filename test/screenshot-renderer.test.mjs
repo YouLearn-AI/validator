@@ -4,7 +4,7 @@ import { GuardedBrowser } from '../guarded-browser.mjs';
 import { UrlRefused } from '../egress-guard.mjs';
 import { createScreenshotRenderer } from '../screenshot-renderer.mjs';
 
-function fakeBrowser({ delayMs = 30, failOn = () => false } = {}) {
+function fakeBrowser({ delayMs = 30, failOn = () => false, failCloseOn = () => false } = {}) {
   let active = 0;
   let peak = 0;
   const started = [];
@@ -29,14 +29,17 @@ function fakeBrowser({ delayMs = 30, failOn = () => false } = {}) {
             async goto(url) { currentHtml = url; },
             async evaluate() {
               await new Promise((r) => setTimeout(r, delayMs));
-              if (failOn(currentHtml, id)) throw new Error('simulated paint failure');
             },
-            async screenshot() { return Buffer.from(`shot-${id}`); },
+            async screenshot() {
+              if (failOn(currentHtml, id)) throw new Error('simulated screenshot failure');
+              return Buffer.from(`shot-${id}`);
+            },
           };
         },
         async close() {
           active -= 1;
           closed.push(id);
+          if (failCloseOn(currentHtml, id)) throw new Error('simulated close failure');
         },
       };
     },
@@ -62,17 +65,23 @@ describe('screenshot renderer concurrency and paint readiness', () => {
     );
   });
 
-  test('releases the semaphore slot when a render fails so queued work continues', async () => {
-    const browser = fakeBrowser({ delayMs: 25, failOn: (html) => html.includes('BOOM') });
+  test('releases the semaphore slot when a render or context.close fails so queued work continues', async () => {
+    const browser = fakeBrowser({
+      delayMs: 25,
+      failOn: (html) => html.includes('BOOM'),
+      failCloseOn: (html) => html.includes('CLOSE_FAIL'),
+    });
     const render = createScreenshotRenderer(browser, { maxConcurrency: 1 });
 
-    const [first, second] = await Promise.allSettled([
+    const [first, second, third] = await Promise.allSettled([
       render({ html: '<p>BOOM</p>' }),
+      render({ html: '<p>CLOSE_FAIL</p>' }),
       render({ html: '<p>ok</p>' }),
     ]);
 
     assert.equal(first.status, 'rejected');
-    assert.equal(second.status, 'fulfilled');
+    assert.equal(second.status, 'rejected');
+    assert.equal(third.status, 'fulfilled');
     assert.equal(browser.peak, 1);
     assert.equal(browser.active, 0);
   });
@@ -106,21 +115,45 @@ describe('screenshot renderer concurrency and paint readiness', () => {
       await browser.close();
     });
 
-    test('renders inline HTML with SVG image after deterministic paint settle', async () => {
+    test('renders inline HTML with SVG image and visibly paints it', async () => {
       const render = createScreenshotRenderer(browser, { maxConcurrency: 2 });
       const dataSvg = 'data:image/svg+xml,' + encodeURIComponent(
-        '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="#0a0"/></svg>',
+        '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><rect width="80" height="80" fill="#0f0"/></svg>',
       );
+      const withoutImg = Buffer.from(await render({
+        html: '<!doctype html><body style="margin:0;background:#123"></body>',
+        width: 320,
+        height: 200,
+        format: 'png',
+      }), 'base64');
+      const withImg = Buffer.from(await render({
+        html: `<!doctype html><body style="margin:0;background:#123"><img src="${dataSvg}" width="80" height="80"></body>`,
+        width: 320,
+        height: 200,
+        format: 'png',
+      }), 'base64');
+      assert.deepEqual(withImg.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      assert.equal(withImg.readUInt32BE(16), 320);
+      assert.equal(withImg.readUInt32BE(20), 200);
+      assert.ok(!withImg.equals(withoutImg), 'rendered PNG must include the decoded SVG image');
+    });
+
+    test('does not hang when a page hijacks requestAnimationFrame or has below-the-fold lazy images', async () => {
+      const render = createScreenshotRenderer(browser, { maxConcurrency: 1, paintSettleTimeoutMs: 300 });
+      const t0 = Date.now();
       const b64 = await render({
-        html: `<!doctype html><body style="margin:0;background:#123"><img src="${dataSvg}" width="40" height="40"></body>`,
+        html: `<!doctype html><body style="margin:0;background:#222">
+          <div style="height:4000px"></div>
+          <img loading="lazy" src="https://example.invalid/never.png" width="100" height="100">
+          <script>window.requestAnimationFrame = () => 0; window.setTimeout = () => 0;</script>
+        </body>`,
         width: 320,
         height: 200,
         format: 'png',
       });
-      const buf = Buffer.from(b64, 'base64');
-      assert.deepEqual(buf.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-      assert.equal(buf.readUInt32BE(16), 320);
-      assert.equal(buf.readUInt32BE(20), 200);
+      const elapsed = Date.now() - t0;
+      assert.ok(Buffer.from(b64, 'base64').length > 0);
+      assert.ok(elapsed < 4000, `expected host-side paint deadline to bound render, took ${elapsed} ms`);
     });
   });
 });

@@ -25,9 +25,19 @@ describe('Mermaid syntax validation without per-request re-init', () => {
   });
 
   test('does not leak init directives between requests', async () => {
+    const mermaid = (await import('mermaid')).default;
+    assert.deepEqual(await validateDiagramSyntax('graph TD\n  A --> B'), { valid: true });
+    const baselineCfg = mermaid.mermaidAPI.getConfig();
+    const baseline = { theme: baselineCfg.theme, curve: baselineCfg.flowchart.curve };
+
     const withDirective = "%%{init: {'theme': 'dark', 'flowchart': {'curve': 'linear'}}}%%\ngraph TD\n  A --> B";
     assert.deepEqual(await validateDiagramSyntax(withDirective), { valid: true });
+    assert.equal(mermaid.mermaidAPI.getConfig().theme, 'dark');
+    assert.equal(mermaid.mermaidAPI.getConfig().flowchart.curve, 'linear');
+
     assert.deepEqual(await validateDiagramSyntax('graph TD\n  A --> B'), { valid: true });
+    assert.equal(mermaid.mermaidAPI.getConfig().theme, baseline.theme);
+    assert.equal(mermaid.mermaidAPI.getConfig().flowchart.curve, baseline.curve);
   });
 
   test('rejects empty or non-string input', async () => {

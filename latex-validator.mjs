@@ -284,17 +284,17 @@ function findDelimiterAtPosition(
   return null;
 }
 
-/**
- * The delimiters' math in `text`, checked from `start` until `errors` holds `maxErrors`; returns where the scan
- * stopped. A delimiter's math is checked with KaTeX, a KaTeX environment whole. Quotes in the errors come from
- * `quoted`, a text of the same length (the original, when `text` blanks some of it out).
- */
 function buildDelimiterRegex(delimiters) {
   return new RegExp(
     "(" + delimiters.map((x) => escapeRegex(x.left)).join("|") + ")"
   );
 }
 
+/**
+ * The delimiters' math in `text`, checked from `start` until `errors` holds `maxErrors`; returns where the scan
+ * stopped. A delimiter's math is checked with KaTeX, a KaTeX environment whole. Quotes in the errors come from
+ * `quoted`, a text of the same length (the original, when `text` blanks some of it out).
+ */
 function scanDelimiters(text, delimiters, errors, maxErrors, quoted = text, regexLeft = buildDelimiterRegex(delimiters)) {
   let position = 0;
 
@@ -354,14 +354,14 @@ function scanDelimiters(text, delimiters, errors, maxErrors, quoted = text, rege
   return position;
 }
 
-/**
- * The error for the math `text` holds from `start` to `end`, `math` as KaTeX is given it, or null when KaTeX draws
- * it. Math over MAX_MATH_LENGTH or holding a macro definition is null unread: KaTeX's time on it has no bound.
- */
 function parseKatex(math, displayMode) {
   katex.__parse(math, { displayMode, throwOnError: true, strict: KATEX_STRICT });
 }
 
+/**
+ * The error for the math `text` holds from `start` to `end`, `math` as KaTeX is given it, or null when KaTeX draws
+ * it. Math over MAX_MATH_LENGTH or holding a macro definition is null unread: KaTeX's time on it has no bound.
+ */
 function mathError(text, start, end, math, displayMode, hint = "") {
   if (math.length > MAX_MATH_LENGTH || MACRO_DEFINITION.test(math)) return null;
   try {
