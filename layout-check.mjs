@@ -23,8 +23,14 @@
 // into a log line. One check at a time per instance; a hard deadline ends a check that runs too long.
 
 import { createHash } from 'node:crypto';
+import {
+  createConcurrencyGate, DEFAULT_SERVER_CONCURRENCY, MAX_SERVER_CONCURRENCY, parseMaxConcurrency,
+} from './concurrency-gate.mjs';
 import { errorCode } from './request-errors.mjs';
 import { AVOID, PREFER, pickControl, sanitizeTarget } from './video-renderer.mjs';
+
+export const DEFAULT_CHECK_SERVER_CONCURRENCY = DEFAULT_SERVER_CONCURRENCY;
+export const MAX_CHECK_SERVER_CONCURRENCY = MAX_SERVER_CONCURRENCY;
 
 export const CHECK_DEFAULTS = Object.freeze({
   widths: Object.freeze([390, 1280]),
@@ -67,7 +73,16 @@ export const CHECK_DEFAULTS = Object.freeze({
   // click does not go through that queue, so it gets this much longer once the page has answered.
   lateStepGraceMs: 500,
   shotQuality: 70,
+  maxConcurrency: 1,
+  earlyExitSettled: true,
 });
+
+/** Parse a positive-integer concurrency env var for check-server, clamping to max and falling back safely when invalid. */
+export function parseCheckMaxConcurrency(raw, fallback = DEFAULT_CHECK_SERVER_CONCURRENCY, {
+  log = console, max = MAX_CHECK_SERVER_CONCURRENCY,
+} = {}) {
+  return parseMaxConcurrency(raw, fallback, { log, tag: 'CHECK_LAYOUT', max });
+}
 
 // Finding types in the order they are sent and numbered: what students notice first.
 export const FINDING_TYPES = Object.freeze(['overlap', 'cut', 'wide', 'covered', 'crossed']);
@@ -233,7 +248,69 @@ function drawBoxes({ boxes, left, top }) {
 // clearRect/fillRect or a width/height reset forgets that canvas's earlier texts, so the list is what is on screen.
 const HOOK = () => {
   if (window.__lc || window === window.top) return;
-  const LC = (window.__lc = { texts: [], seq: 0, ids: new WeakMap(), n: 0, tainted: false });
+  const LC = (window.__lc = {
+    texts: [], seq: 0, ops: 0, domMut: 0, observerActive: false,
+    pendingTimers: new Set(), pendingIntervals: new Set(), untrackedTimer: false,
+    ids: new WeakMap(), n: 0, tainted: false,
+  });
+  const origSetTimeout = window.setTimeout;
+  const origClearTimeout = window.clearTimeout;
+  const origSetInterval = window.setInterval;
+  const origClearInterval = window.clearInterval;
+  window.setTimeout = function (fn, delay, ...args) {
+    if (typeof fn !== "function") {
+      LC.untrackedTimer = true;
+      return origSetTimeout.call(window, fn, delay, ...args);
+    }
+    let id;
+    const wrapped = function (...cbArgs) {
+      LC.pendingTimers.delete(id);
+      return fn.apply(this, cbArgs);
+    };
+    id = origSetTimeout.call(window, wrapped, delay, ...args);
+    LC.pendingTimers.add(id);
+    return id;
+  };
+  window.clearTimeout = function (id) {
+    LC.pendingTimers.delete(Number(id));
+    return origClearTimeout.call(window, id);
+  };
+  window.setInterval = function (fn, delay, ...args) {
+    const id = origSetInterval.call(window, fn, delay, ...args);
+    LC.pendingIntervals.add(id);
+    return id;
+  };
+  window.clearInterval = function (id) {
+    LC.pendingIntervals.delete(Number(id));
+    return origClearInterval.call(window, id);
+  };
+  const MO = typeof MutationObserver === "function" ? MutationObserver : null;
+  const startObserver = () => {
+    if (LC.observerActive || !MO || !document.documentElement) return;
+    try {
+      const observer = new MO(() => { LC.domMut += 1; });
+      observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+      LC.observerActive = true;
+      document.removeEventListener("readystatechange", startObserver);
+    } catch {}
+  };
+  if (document.documentElement) startObserver();
+  else {
+    document.addEventListener("readystatechange", startObserver);
+    document.addEventListener("DOMContentLoaded", startObserver, { once: true });
+  }
+  for (const Ctor of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+    if (!Ctor || !Ctor.prototype) continue;
+    for (const k of ["drawArrays", "drawElements"]) {
+      const orig = Ctor.prototype[k];
+      if (typeof orig === "function") {
+        Ctor.prototype[k] = function () {
+          LC.ops += 1;
+          return orig.apply(this, arguments);
+        };
+      }
+    }
+  }
   const P = CanvasRenderingContext2D.prototype;
   const cid = (cv) => { if (!LC.ids.has(cv)) LC.ids.set(cv, ++LC.n); return LC.ids.get(cv); };
   const forget = (cv) => { const id = cid(cv); LC.texts = LC.texts.filter((t) => t.canvas !== id); };
@@ -261,9 +338,19 @@ const HOOK = () => {
     if (x1 - x0 < 2 || y1 - y0 < 2 || LC.tainted) return null;
     try { return { img: ctx.getImageData(x0, y0, x1 - x0, y1 - y0), x0, y0, w: x1 - x0, h: y1 - y0 }; } catch { LC.tainted = true; return null; }
   };
+  for (const k of ["stroke", "fill", "drawImage", "putImageData"]) {
+    const orig = P[k];
+    if (typeof orig === "function") {
+      P[k] = function () {
+        LC.ops += 1;
+        return orig.apply(this, arguments);
+      };
+    }
+  }
   for (const k of ["fillText", "strokeText"]) {
     const orig = P[k];
     P[k] = function (text, x, y, maxW) {
+      LC.ops += 1;
       const s = String(text);
       if (!s.trim() || !this.canvas || !(this.canvas instanceof HTMLCanvasElement)) return orig.apply(this, arguments);
       let bx = null, under = null;
@@ -285,11 +372,11 @@ const HOOK = () => {
     const x0 = T.a * x + T.e, y0 = T.d * y + T.f, x1 = T.a * (x + w) + T.e, y1 = T.d * (y + h) + T.f;
     return Math.abs(x1 - x0) * Math.abs(y1 - y0) >= 0.9 * cv.width * cv.height;
   };
-  const cr = P.clearRect; P.clearRect = function (x, y, w, h) { if (this.canvas instanceof HTMLCanvasElement && full(this, x, y, w, h)) forget(this.canvas); return cr.apply(this, arguments); };
-  const fr = P.fillRect; P.fillRect = function (x, y, w, h) { if (this.canvas instanceof HTMLCanvasElement && full(this, x, y, w, h)) forget(this.canvas); return fr.apply(this, arguments); };
+  const cr = P.clearRect; P.clearRect = function (x, y, w, h) { LC.ops += 1; if (this.canvas instanceof HTMLCanvasElement && full(this, x, y, w, h)) forget(this.canvas); return cr.apply(this, arguments); };
+  const fr = P.fillRect; P.fillRect = function (x, y, w, h) { LC.ops += 1; if (this.canvas instanceof HTMLCanvasElement && full(this, x, y, w, h)) forget(this.canvas); return fr.apply(this, arguments); };
   for (const dim of ["width", "height"]) {
     const d = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, dim);
-    Object.defineProperty(HTMLCanvasElement.prototype, dim, { get: d.get, set(v) { forget(this); d.set.call(this, v); }, configurable: true });
+    Object.defineProperty(HTMLCanvasElement.prototype, dim, { get: d.get, set(v) { LC.ops += 1; forget(this); d.set.call(this, v); }, configurable: true });
   }
 };
 
@@ -463,7 +550,31 @@ function measure() {
       .filter((e, _, all) => !all.some((o) => o !== e && o.contains(e))).slice(0, 4).map((e) => `${desc(e)} (${Math.round(e.getBoundingClientRect().width)} px wide, right edge at ${Math.round(e.getBoundingClientRect().right)})`);
     out.push({ type: "wide", text: `page is ${sw - W} px wider than the screen`, kind: "page", box: [W, 0, sw, H], note: wide.join("; ") });
   }
-  return { W, H, scrollW: sw, labels: labels.length, canvasTexts: labels.filter((x) => x.kind === "canvas").length, tainted: !!(LC && LC.tainted), findings: out };
+  let runningAnims = -1;
+  try {
+    runningAnims = typeof document.getAnimations === "function"
+      ? document.getAnimations().filter((a) => a.playState === "running").length
+      : -1;
+  } catch {}
+  const fontsLoaded = Boolean(document.fonts && document.fonts.status === "loaded");
+  const pendingTimers = LC
+    ? (LC.untrackedTimer ? 1 : LC.pendingTimers.size + LC.pendingIntervals.size)
+    : -1;
+  return {
+    W,
+    H,
+    scrollW: sw,
+    labels: labels.length,
+    canvasTexts: labels.filter((x) => x.kind === "canvas").length,
+    tainted: !!(LC && LC.tainted),
+    domMut: LC ? LC.domMut : -1,
+    canvasOps: LC ? LC.ops : -1,
+    observerActive: !!(LC && LC.observerActive),
+    runningAnims,
+    pendingTimers,
+    fontsLoaded,
+    findings: out,
+  };
 }
 
 // Strings from the page: control characters out, shortened. Anything that isn't a string is empty.
@@ -510,12 +621,52 @@ export function sanitizeSample(raw) {
     });
   }
   const size = (v) => (Number.isFinite(v) && v >= 0 ? Math.round(Math.min(v, BOX_LIMIT)) : 0);
+  const nonNegInt = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
   return {
     viewportWidth: size(sample.W),
     viewportHeight: size(sample.H),
     pageWidth: size(sample.scrollW),
     findings,
+    stability: {
+      observerActive: sample.observerActive === true,
+      domMutations: nonNegInt(sample.domMut),
+      canvasOps: nonNegInt(sample.canvasOps),
+      runningAnimations: nonNegInt(sample.runningAnims),
+      pendingTimers: nonNegInt(sample.pendingTimers),
+      fontsLoaded: sample.fontsLoaded === true,
+    },
   };
+}
+
+function findingKey(f) {
+  return f.type === 'wide' ? 'wide' : `${f.type}|${f.kind}|${f.text}`;
+}
+
+/**
+ * Whether two consecutive sanitized samples prove the layout is completely static and settled (zero DOM or canvas
+ * mutations, zero running animations, fonts loaded, identical viewport/page dimensions and identical finding set).
+ * Fails safe (returns false) if any stability counter is missing or forged.
+ */
+export function isSampleSettled(prev, curr) {
+  const a = prev?.stability;
+  const b = curr?.stability;
+  if (!a || !b) return false;
+  if (!a.observerActive || !b.observerActive) return false;
+  if (!a.fontsLoaded || !b.fontsLoaded) return false;
+  if (a.domMutations === null || b.domMutations === null || a.domMutations !== b.domMutations) return false;
+  if (a.canvasOps === null || b.canvasOps === null || a.canvasOps !== b.canvasOps) return false;
+  if (a.runningAnimations !== 0 || b.runningAnimations !== 0) return false;
+  if (a.pendingTimers !== 0 || b.pendingTimers !== 0) return false;
+  if (curr.viewportWidth <= 0 || prev.viewportWidth !== curr.viewportWidth || prev.pageWidth !== curr.pageWidth) {
+    return false;
+  }
+  const keysA = new Set((prev.findings || []).map(findingKey));
+  const keysB = new Set((curr.findings || []).map(findingKey));
+  if (keysA.size !== keysB.size) return false;
+  for (const key of keysA) {
+    if (!keysB.has(key)) return false;
+  }
+  return true;
 }
 
 /**
@@ -581,7 +732,13 @@ function createGate(widths, max) {
  */
 export function createLayoutChecker(guardedBrowser, { options = {}, log = console } = {}) {
   const o = { ...CHECK_DEFAULTS, ...options };
-  let busy = false;
+  if (!Number.isInteger(o.maxConcurrency) || o.maxConcurrency < 1) {
+    throw new RangeError('maxConcurrency must be a positive integer');
+  }
+  if (typeof o.earlyExitSettled !== 'boolean') {
+    throw new TypeError('earlyExitSettled must be a boolean');
+  }
+  const slots = createConcurrencyGate(o.maxConcurrency);
 
   // One width: open, load, sample, report to the gate, screenshot with the boxes, use the first control, watch.
   async function checkWidth(width, html, { signal, contexts, gate, progress, deadlineAt }) {
@@ -618,6 +775,7 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
       // an endless loop. Answered: the step's own answer if it comes soon after, else SKIPPED. Neither answered
       // within hangConfirmMs (cut to the deadline): HUNG, with a "Hang" error for the phase; if the deadline left
       // less than minHangConfirmMs to ask, the check is "timed_out".
+      let hadLateOrSkipped = false;
       const step = async (promise) => {
         const t0 = Date.now();
         const r = await settleStep(promise, () => frame.evaluate(() => true), {
@@ -625,6 +783,7 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
           lateStepGraceMs: o.lateStepGraceMs, until: deadlineAt - o.answerReserveMs,
         });
         if (r.outcome === 'done' && !r.late) return r.value;
+        hadLateOrSkipped = true;
         const stageName = progress.byWidth[width];
         // Times and codes only.
         log.info(`[CHECK_LAYOUT] slow step width=${width} stage=${stageName} ms=${Date.now() - t0} outcome=${r.outcome}`);
@@ -668,6 +827,9 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
       stage('sample');
       const seen = new Map();
       let last = sanitizeSample(null);
+      let prevSample = null;
+      let consecutiveSettled = 0;
+      const requiredSettledPairs = Math.max(1, o.minSeen - 1);
       // Wider than the screen at any sample: also when the cap leaves its finding out, the guard needs it.
       let wide = false;
       let hung = false;
@@ -685,13 +847,27 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
         if (last.viewportWidth > 0 && last.pageWidth > last.viewportWidth + 1) wide = true;
         for (const f of last.findings) {
           // One "wide" finding a width, whatever the overflow measured at each sample.
-          const key = f.type === 'wide' ? 'wide' : `${f.type}|${f.kind}|${f.text}`;
+          const key = findingKey(f);
           const entry = seen.get(key) || { ...f, seen: 0, sample: -1 };
           // Once per sample (two labels with the same text count once), with that sample's first box: the latest
           // box, since the screenshot is taken right after the last sample.
           if (entry.sample === sample) continue;
           seen.set(key, { ...entry, text: f.text, box: f.box, where: f.where, note: f.note, seen: entry.seen + 1, sample });
         }
+        if (prevSample && isSampleSettled(prevSample, last)) {
+          consecutiveSettled += 1;
+        } else {
+          consecutiveSettled = 0;
+        }
+        if (
+          o.earlyExitSettled
+          && !hadLateOrSkipped
+          && consecutiveSettled >= requiredSettledPairs
+          && sample < o.samplesMs.length - 1
+        ) {
+          break;
+        }
+        prevSample = last;
       }
       const persistent = [...seen.values()].filter((f) => f.type === 'wide' || f.seen >= o.minSeen);
       arrived = true;
@@ -760,8 +936,7 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
    * @throws {CheckFailed} anything but the deadline, named by stage and code only
    */
   return async function checkLayout({ html, widths = [...o.widths] }) {
-    if (busy) throw new CheckBusy();
-    busy = true;
+    if (!slots.tryAcquire()) throw new CheckBusy();
     const t0 = Date.now();
     const warm = guardedBrowser.running();
     const controller = new AbortController();
@@ -821,21 +996,31 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
         throw new CheckFailed(stageText(), code);
       }
     } finally {
-      clearTimeout(timer);
-      controller.abort();
-      // Close the contexts within the teardown budget; a context that won't close (a page stuck in a loop holds
-      // its renderer) ends with Chromium, and the next check launches a new one.
-      const until = Date.now() + o.teardownMs;
-      const closed = await within(Promise.all(contexts.map((c) => c.close().catch(() => {}))), o.teardownMs)
-        .then(() => true, () => false);
-      // Every width's task, not the first to fail: one stuck in newContext needs the reset too.
-      const ended = await within(Promise.allSettled(tasks), Math.max(0, until - Date.now()))
-        .then(() => true, () => false);
-      if (!closed || !ended) {
-        log.warn(`[CHECK_LAYOUT] teardown stalled (closed=${closed} ended=${ended}); resetting the browser`);
-        await guardedBrowser.reset().catch(() => {});
+      try {
+        clearTimeout(timer);
+        controller.abort();
+        // Close the contexts within the teardown budget; a context that won't close (a page stuck in a loop holds
+        // its renderer) ends with Chromium, and the next check launches a new one.
+        const teardownUntil = Date.now() + o.teardownMs;
+        const closeBudgetMs = slots.active > 1 ? Math.floor(o.teardownMs / 2) : o.teardownMs;
+        const closeUntil = Date.now() + closeBudgetMs;
+        const closed = await within(Promise.all(contexts.map((c) => c.close().catch(() => {}))), closeBudgetMs)
+          .then(() => true, () => false);
+        // Every width's task, not the first to fail: one stuck in newContext needs the reset too.
+        const ended = await within(Promise.allSettled(tasks), Math.max(0, closeUntil - Date.now()))
+          .then(() => true, () => false);
+        if (!closed || !ended) {
+          log.warn(`[CHECK_LAYOUT] teardown stalled (closed=${closed} ended=${ended}); resetting the browser`);
+          try {
+            await slots.beginReset(Math.max(0, teardownUntil - Date.now()));
+            await guardedBrowser.reset().catch(() => {});
+          } finally {
+            slots.endReset();
+          }
+        }
+      } finally {
+        slots.release();
       }
-      busy = false;
     }
   };
 }

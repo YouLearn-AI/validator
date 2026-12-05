@@ -2,7 +2,9 @@
 // renderer's image (Dockerfile.video) with its own entry point: Cloud Run `--command node --args check-server.mjs`.
 import { GuardedBrowser } from './guarded-browser.mjs';
 import { createCheckApp, listenWhenReady } from './check-app.mjs';
-import { createLayoutChecker } from './layout-check.mjs';
+import {
+  createLayoutChecker, DEFAULT_CHECK_SERVER_CONCURRENCY, parseCheckMaxConcurrency,
+} from './layout-check.mjs';
 
 // As in video-server.mjs: a Chromium that never gets ready is ended by exiting the process (Playwright's exit
 // handler kills it), and Cloud Run starts a fresh instance. The pages are model-written HTML, which can put its
@@ -16,7 +18,11 @@ const browser = new GuardedBrowser({
     setTimeout(() => process.exit(1), 2000);
   },
 });
-const app = createCheckApp({ checkLayout: createLayoutChecker(browser) });
+const maxConcurrency = parseCheckMaxConcurrency(
+  process.env.CHECK_MAX_CONCURRENCY,
+  DEFAULT_CHECK_SERVER_CONCURRENCY,
+);
+const app = createCheckApp({ checkLayout: createLayoutChecker(browser, { options: { maxConcurrency } }) });
 
 // Chromium starts while the instance starts, before the port opens (listenWhenReady says why), so the first
 // request finds it running: the backend sends GET /health when the model starts writing.

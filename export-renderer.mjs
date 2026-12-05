@@ -19,6 +19,10 @@
 // time per instance; a hard deadline ends a render that runs too long. Logs hold codes, counts and times only,
 // never the outputs' text, titles or a URL.
 
+import {
+  createConcurrencyGate, DEFAULT_SERVER_CONCURRENCY, MAX_SERVER_CONCURRENCY,
+  parseMaxConcurrency as parseSharedMaxConcurrency,
+} from './concurrency-gate.mjs';
 import { errorCode } from './request-errors.mjs';
 import {
   DOCX_TYPE, WORD_LIMITS, WordFailed, wordPictures, wordSource,
@@ -29,6 +33,16 @@ export const EXPORT_FORMATS = Object.freeze({
   pdf: Object.freeze({ type: 'application/pdf' }),
   docx: Object.freeze({ type: DOCX_TYPE }),
 });
+
+export const DEFAULT_EXPORT_SERVER_CONCURRENCY = DEFAULT_SERVER_CONCURRENCY;
+export const MAX_EXPORT_SERVER_CONCURRENCY = MAX_SERVER_CONCURRENCY;
+
+/** Parse a positive-integer concurrency env var for export-server, defaulting its log tag to EXPORT. */
+export function parseMaxConcurrency(raw, fallback = DEFAULT_EXPORT_SERVER_CONCURRENCY, {
+  log = console, tag = 'EXPORT', max = MAX_EXPORT_SERVER_CONCURRENCY,
+} = {}) {
+  return parseSharedMaxConcurrency(raw, fallback, { log, tag, max });
+}
 
 export const EXPORT_DEFAULTS = Object.freeze({
   // A4 less the margins below, in CSS pixels (96 per inch): 182 mm wide.
@@ -44,6 +58,12 @@ export const EXPORT_DEFAULTS = Object.freeze({
   teardownMs: 15_000,
   // A file larger than this is refused: the backend holds it in memory to send it on.
   maxBytes: 60_000_000,
+  maxConcurrency: 1,
+  assetCacheMaxBytes: 64 * 1024 * 1024,
+  assetCacheMaxEntries: 256,
+  assetCacheMaxItemBytes: 5 * 1024 * 1024,
+  assetCacheTtlMs: 5 * 60 * 1000,
+  assetCacheImmutableTtlMs: 60 * 60 * 1000,
 });
 
 // Page number and count, centred in the footer: no text from the outputs, so nothing needs a direction.
@@ -154,6 +174,186 @@ function within(promise, ms) {
 }
 
 const isCount = (value) => Number.isInteger(value) && value >= 0;
+const STATIC_ASSET_TYPES = new Set(['script', 'stylesheet', 'font']);
+const STRIPPED_CACHE_HEADERS = new Set([
+  'content-encoding',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'keep-alive',
+  'set-cookie',
+  'te',
+  'trailer',
+  'upgrade',
+  'proxy-authenticate',
+  'proxy-authorization',
+]);
+
+
+
+function headerValue(headers, name) {
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (k.toLowerCase() === target) return v;
+  }
+  return undefined;
+}
+
+/**
+ * Strip hop-by-hop, cookie and wire-encoding headers when storing a decompressed Playwright APIResponse body,
+ * replacing Content-Length with the exact uncompressed buffer length.
+ */
+export function sanitizeCachedHeaders(headers, bodyLength) {
+  const clean = {};
+  for (const [k, v] of Object.entries(headers || {})) {
+    const lower = k.toLowerCase();
+    if (STRIPPED_CACHE_HEADERS.has(lower)) continue;
+    clean[lower] = v;
+  }
+  clean['content-length'] = String(bodyLength);
+  return clean;
+}
+
+/**
+ * Determine how long (ms) an already-validated same-origin GET response may be cached in memory, or 0 when it
+ * must not be cached. Respects Cache-Control directives, Vary: *, Set-Cookie, and immutable static paths.
+ */
+export function cacheTtlForResponse({ url, resourceType, status, headers }, {
+  defaultTtlMs = EXPORT_DEFAULTS.assetCacheTtlMs,
+  immutableTtlMs = EXPORT_DEFAULTS.assetCacheImmutableTtlMs,
+} = {}) {
+  if (status !== 200) return 0;
+  if (headerValue(headers, 'set-cookie') !== undefined) return 0;
+  const vary = headerValue(headers, 'vary');
+  if (typeof vary === 'string' && vary.trim() !== '') {
+    // Only Accept-Encoding is safe to ignore because cached bodies are stored decompressed.
+    const tokens = vary.split(',').map((token) => token.trim().toLowerCase()).filter(Boolean);
+    if (tokens.some((token) => token !== 'accept-encoding')) return 0;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return 0;
+  }
+
+  const rawCc = headerValue(headers, 'cache-control');
+  let hasImmutable = false;
+  let hasMustRevalidate = false;
+  let maxAgeMs = null;
+  if (typeof rawCc === 'string' && rawCc.trim().length > 0) {
+    for (const part of rawCc.split(',')) {
+      const token = part.trim().toLowerCase();
+      if (!token) continue;
+      if (token === 'no-store' || token === 'private' || token === 'no-cache') return 0;
+      if (token === 'immutable') hasImmutable = true;
+      if (token === 'must-revalidate') hasMustRevalidate = true;
+      if (token.startsWith('max-age=')) {
+        const rawSeconds = token.slice('max-age='.length).replace(/^"|"$/g, '');
+        if (!/^\d+$/.test(rawSeconds)) return 0;
+        const seconds = Number.parseInt(rawSeconds, 10);
+        if (seconds === 0) return 0;
+        maxAgeMs = seconds * 1000;
+      }
+    }
+  }
+
+  const isNextStatic = parsed.pathname.startsWith('/_next/static/');
+  if (isNextStatic || hasImmutable) {
+    if (immutableTtlMs <= 0) return 0;
+    return maxAgeMs !== null ? Math.min(maxAgeMs, immutableTtlMs) : immutableTtlMs;
+  }
+  if (hasMustRevalidate && maxAgeMs === null) return 0;
+  if (STATIC_ASSET_TYPES.has(resourceType)) {
+    if (defaultTtlMs <= 0) return 0;
+    return maxAgeMs !== null ? Math.min(maxAgeMs, defaultTtlMs) : defaultTtlMs;
+  }
+  if (maxAgeMs !== null && defaultTtlMs > 0) {
+    return Math.min(maxAgeMs, defaultTtlMs);
+  }
+  return 0;
+}
+
+/**
+ * Bounded LRU in-memory cache for validated same-origin print assets (JS/CSS/fonts).
+ * @param {{ maxBytes?: number, maxEntries?: number, maxItemBytes?: number, now?: () => number }} [config]
+ */
+export function createExportAssetCache({
+  maxBytes = EXPORT_DEFAULTS.assetCacheMaxBytes,
+  maxEntries = EXPORT_DEFAULTS.assetCacheMaxEntries,
+  maxItemBytes = EXPORT_DEFAULTS.assetCacheMaxItemBytes,
+  now = Date.now,
+} = {}) {
+  const entries = new Map();
+  let totalBytes = 0;
+
+  const remove = (key) => {
+    const existing = entries.get(key);
+    if (!existing) return;
+    entries.delete(key);
+    totalBytes -= existing.size;
+  };
+
+  return {
+    get(key) {
+      const entry = entries.get(key);
+      if (!entry) return null;
+      if (entry.expiresAt <= now()) {
+        remove(key);
+        return null;
+      }
+      entries.delete(key);
+      entries.set(key, entry);
+      return { status: entry.status, headers: { ...entry.headers }, body: entry.body };
+    },
+    set(key, { status, headers, body, ttlMs }) {
+      if (maxBytes <= 0 || maxEntries <= 0 || maxItemBytes <= 0 || !Number.isFinite(ttlMs) || ttlMs <= 0) {
+        return false;
+      }
+      if (!Buffer.isBuffer(body) || body.length > maxItemBytes || body.length > maxBytes) return false;
+      remove(key);
+      while (entries.size >= maxEntries || totalBytes + body.length > maxBytes) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        remove(oldest);
+      }
+      entries.set(key, {
+        status,
+        headers: Object.freeze({ ...headers }),
+        body,
+        size: body.length,
+        expiresAt: now() + ttlMs,
+      });
+      totalBytes += body.length;
+      return true;
+    },
+    clear() {
+      entries.clear();
+      totalBytes = 0;
+    },
+    get size() {
+      return entries.size;
+    },
+    get bytes() {
+      return totalBytes;
+    },
+  };
+}
+
+function validateRendererOptions(o) {
+  if (!Number.isInteger(o.maxConcurrency) || o.maxConcurrency < 1) {
+    throw new RangeError('maxConcurrency must be a positive integer');
+  }
+  for (const name of ['assetCacheMaxBytes', 'assetCacheMaxItemBytes', 'assetCacheTtlMs', 'assetCacheImmutableTtlMs']) {
+    if (!Number.isFinite(o[name]) || o[name] < 0) {
+      throw new RangeError(`${name} must be a non-negative finite number`);
+    }
+  }
+  if (!Number.isInteger(o.assetCacheMaxEntries) || o.assetCacheMaxEntries < 0) {
+    throw new RangeError('assetCacheMaxEntries must be a non-negative integer');
+  }
+}
 
 /**
  * A render bound to one GuardedBrowser and one print page.
@@ -164,8 +364,14 @@ const isCount = (value) => Number.isInteger(value) && value >= 0;
  */
 export function createExportRenderer(guardedBrowser, { printUrl, word = null, options = {}, log = console }) {
   const o = { ...EXPORT_DEFAULTS, ...options };
+  validateRendererOptions(o);
   const allowedOrigin = new URL(printUrl).origin;
-  let busy = false;
+  const slots = createConcurrencyGate(o.maxConcurrency);
+  const assetCache = createExportAssetCache({
+    maxBytes: o.assetCacheMaxBytes,
+    maxEntries: o.assetCacheMaxEntries,
+    maxItemBytes: o.assetCacheMaxItemBytes,
+  });
 
   /**
    * Draw `doc` ({ title, language, direction, outputs: [{ kind, title, chunks }] }) and make it a file: an A4
@@ -180,8 +386,7 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
    */
   return async function render(doc, format = 'pdf') {
     if (!Object.hasOwn(EXPORT_FORMATS, format)) throw new ExportFailed('config', 'bad_format');
-    if (busy) throw new ExportBusy();
-    busy = true;
+    if (!slots.tryAcquire()) throw new ExportBusy();
     const t0 = Date.now();
     const deadlineAt = t0 + o.deadlineMs;
     const warm = guardedBrowser.running();
@@ -190,10 +395,12 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
     let context = null;
     // Requests the page made that a print does not need (exportRequestAllowed), aborted in the browser.
     let blocked = 0;
+    let cacheHits = 0;
     // Set when the render ends (the deadline included): a context that opens after that is closed at once, and a
     // Word conversion that has not started never starts.
     let ended = false;
     let succeeded = false;
+    const wordAbort = new AbortController();
     let timer;
     const expired = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new ExportTimeout(o.deadlineMs)), o.deadlineMs);
@@ -218,8 +425,9 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
         await context.routeWebSocket(/.*/, (ws) => ws.close());
         await context.route('**/*', async (route) => {
           const request = route.request();
+          const url = request.url();
           const resourceType = request.resourceType();
-          if (!exportRequestAllowed({ url: request.url(), resourceType }, allowedOrigin)) {
+          if (!exportRequestAllowed({ url, resourceType }, allowedOrigin)) {
             blocked += 1;
             return route.abort('blockedbyclient').catch(() => {});
           }
@@ -228,6 +436,21 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
           // other request is fetched here (through the same egress guard) with no redirect followed: a request from
           // the print page's origin can never be sent on to another origin.
           if (resourceType === 'image') return route.continue().catch(() => {});
+
+          const canCache = request.method() === 'GET' && !request.headers().authorization
+            && o.assetCacheMaxBytes > 0 && o.assetCacheMaxEntries > 0;
+          let cacheKey = null;
+          if (canCache) {
+            const normalized = new URL(url);
+            normalized.hash = '';
+            cacheKey = normalized.href;
+            const cached = assetCache.get(cacheKey);
+            if (cached) {
+              cacheHits += 1;
+              return route.fulfill(cached).catch(() => {});
+            }
+          }
+
           let response;
           try {
             // maxRedirects 0: a redirect comes back as it is, never followed.
@@ -236,9 +459,31 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
             // The guard refused it, it timed out, or the render ended.
             return route.abort('failed').catch(() => {});
           }
-          if (REDIRECT_STATUSES.has(response.status())) {
+          const status = response.status();
+          if (REDIRECT_STATUSES.has(status)) {
             blocked += 1;
             return route.abort('blockedbyclient').catch(() => {});
+          }
+
+          if (cacheKey) {
+            const headers = response.headers();
+            const ttlMs = cacheTtlForResponse(
+              { url: cacheKey, resourceType, status, headers },
+              { defaultTtlMs: o.assetCacheTtlMs, immutableTtlMs: o.assetCacheImmutableTtlMs },
+            );
+            const declaredLength = Number.parseInt(headerValue(headers, 'content-length') || '', 10);
+            const tooLarge = Number.isFinite(declaredLength) && declaredLength > o.assetCacheMaxItemBytes;
+            if (ttlMs > 0 && !tooLarge) {
+              let body;
+              try {
+                body = await response.body();
+              } catch {
+                return route.abort('failed').catch(() => {});
+              }
+              const cleanHeaders = sanitizeCachedHeaders(headers, body.length);
+              assetCache.set(cacheKey, { status, headers: cleanHeaders, body, ttlMs });
+              return route.fulfill({ status, headers: { ...cleanHeaders }, body }).catch(() => {});
+            }
           }
           return route.fulfill({ response }).catch(() => {});
         });
@@ -271,7 +516,7 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
         }
         stage = format === 'docx' ? 'word' : 'print';
         const made = format === 'docx'
-          ? await wordFile(page, language, () => (ended ? 0 : deadlineAt - Date.now()))
+          ? await wordFile(page, language, () => (ended ? 0 : deadlineAt - Date.now()), wordAbort.signal)
           : { file: await printPdf(page), left: 0 };
         if (made.file.length > o.maxBytes) throw new ExportFailed(stage, 'too_large');
         return { file: made.file, diagrams: drawn.diagrams, imagesFailed: drawn.imagesFailed + made.left };
@@ -281,8 +526,9 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
       succeeded = true;
       const ms = Date.now() - t0;
       log.info(`[EXPORT] ok format=${format} outputs=${doc.outputs.length} diagrams=${result.diagrams} `
-        + `images_failed=${result.imagesFailed} blocked=${blocked} bytes=${result.file.length} warm=${warm} ms=${ms}`);
-      return { ...result, blocked, ms, warm };
+        + `images_failed=${result.imagesFailed} blocked=${blocked} bytes=${result.file.length} warm=${warm} `
+        + `cache_hits=${cacheHits} ms=${ms}`);
+      return { ...result, blocked, ms, warm, cacheHits };
     } catch (error) {
       if (error instanceof ExportTimeout) {
         log.warn(`[EXPORT] timed_out format=${format} stage=${stage} blocked=${blocked} warm=${warm} ms=${Date.now() - t0}`);
@@ -294,22 +540,35 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
         + `ms=${Date.now() - t0}`);
       throw error instanceof ExportFailed ? error : new ExportFailed(stage, code);
     } finally {
-      ended = true;
-      clearTimeout(timer);
-      // A context that won't close (a page stuck in a loop holds its renderer) ends with Chromium: the next
-      // export launches a new one. A deadline that passed while the context was still opening has no context to
-      // close yet: the work closes it when it opens (above), and the renderer waits for that here, so the next
-      // export never runs beside it; a context that is still not open, or not closed, by then ends with Chromium too.
-      const closed = await within(context ? context.close() : Promise.allSettled([work]), o.teardownMs)
-        .then(() => true, () => false);
-      if (!closed) {
-        log.warn('[EXPORT] teardown stalled; resetting the browser');
-        await guardedBrowser.reset().catch(() => {});
+      try {
+        ended = true;
+        clearTimeout(timer);
+        if (!succeeded && format === 'docx' && word) wordAbort.abort();
+        // A context that won't close (a page stuck in a loop holds its renderer) ends with Chromium: the next
+        // export launches a new one. A deadline that passed while the context was still opening has no context to
+        // close yet: the work closes it when it opens (above), and the renderer waits for that here, so the next
+        // export never runs beside it; a context that is still not open, or not closed, by then ends with Chromium too.
+        // Keep close + sibling-drain within o.teardownMs so worst-case deadline + teardown + reset stays under 120 s.
+        const teardownUntil = Date.now() + o.teardownMs;
+        const closeBudgetMs = slots.active > 1 ? Math.floor(o.teardownMs / 2) : o.teardownMs;
+        const closed = await within(context ? context.close() : Promise.allSettled([work]), closeBudgetMs)
+          .then(() => true, () => false);
+        if (!closed) {
+          log.warn('[EXPORT] teardown stalled; resetting the browser');
+          try {
+            await slots.beginReset(Math.max(0, teardownUntil - Date.now()));
+            await guardedBrowser.reset().catch(() => {});
+          } finally {
+            slots.endReset();
+          }
+        }
+        // Only terminate this render's own in-flight worker so concurrent Word renders stay undisturbed.
+        if (!succeeded && format === 'docx' && word) {
+          await word.waitForAbort(wordAbort.signal);
+        }
+      } finally {
+        slots.release();
       }
-      // A Word render that failed or passed its deadline may have left its conversion running: it ends with the
-      // worker before the next render can start, so it never runs into the next one's time.
-      if (!succeeded && format === 'docx' && word) await word.close();
-      busy = false;
     }
   };
 
@@ -324,9 +583,8 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
     });
   }
 
-  /** The drawn page as a Word file in `language`, in the time `remaining()` gives (ms, read when the conversion
-   * starts); `left`: pictures left out of it. */
-  async function wordFile(page, language, remaining) {
+  /** The drawn page as a Word file in language, in the time remaining() gives (ms); left: pictures left out. */
+  async function wordFile(page, language, remaining, signal) {
     if (!word) throw new ExportFailed('word', 'word_unavailable');
     let source;
     try {
@@ -335,11 +593,20 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
       // Not the error itself: its message is the page's.
       throw new ExportFailed('word', 'page_failed');
     }
-    const pictures = await wordPictures(page, source.pictures, o.gotoTimeoutMs);
+    const captureLeft = remaining();
+    if (captureLeft <= 0) throw new ExportTimeout(o.deadlineMs);
+    const pictures = await wordPictures(page, source.pictures, Math.min(o.gotoTimeoutMs, captureLeft)).catch((error) => {
+      if (remaining() <= 0) throw new ExportTimeout(o.deadlineMs);
+      throw error;
+    });
     const timeoutMs = remaining();
     if (timeoutMs <= 0) throw new ExportTimeout(o.deadlineMs);
     // The conversion's time is what is left of the render's: running out of it is the render's deadline.
-    const { docx, missing } = await word.convert({ html: source.html, pictures, language }, timeoutMs).catch((error) => {
+    const { docx, missing } = await word.convert(
+      { html: source.html, pictures, language },
+      timeoutMs,
+      { signal },
+    ).catch((error) => {
       throw error instanceof WordFailed && error.code === 'timeout' ? new ExportTimeout(o.deadlineMs) : error;
     });
     return { file: docx, left: source.skipped + missing };

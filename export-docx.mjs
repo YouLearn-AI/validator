@@ -14,7 +14,18 @@
 // Nothing here parses the answer's text: the page draws it with the chat's components, and pandoc reads the
 // page's HTML. Logs hold codes, counts and times only.
 
+import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
+import zlib from 'node:zlib';
+
+const deflateAsync = promisify(zlib.deflate);
+const inflateAsync = promisify(zlib.inflate);
+
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const MAX_BAND_HEIGHT_CSS = 2400;
+const MAX_BAND_GAP_CSS = 500;
+const MAX_BAND_AREA_CSS = 688 * 2400;
+const CROP_CONCURRENCY = 6;
 
 export const DOCX_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 // A .docx is a zip file.
@@ -250,13 +261,253 @@ export function wordSource(limits) {
   return { html: copy.innerHTML, pictures: groups.flat().map(({ name, clip }) => ({ name, clip })), skipped };
 }
 
+/**
+ * Group pictures into bounded vertical raster bands while keeping each picture's original index so the returned
+ * PNG array preserves exact document order.
+ * @param {{ name: string, clip: { x: number, y: number, width: number, height: number } }[]} pictures
+ */
+export function planPictureBands(pictures, {
+  maxHeight = MAX_BAND_HEIGHT_CSS,
+  maxGap = MAX_BAND_GAP_CSS,
+  maxArea = MAX_BAND_AREA_CSS,
+} = {}) {
+  const entries = pictures.map((picture, index) => ({ ...picture, index }));
+  entries.sort((a, b) => a.clip.y - b.clip.y || a.clip.x - b.clip.x || a.index - b.index);
+  const bands = [];
+  let current = null;
+  for (const entry of entries) {
+    const { clip } = entry;
+    const valid = clip && Number.isFinite(clip.x) && Number.isFinite(clip.y)
+      && Number.isFinite(clip.width) && Number.isFinite(clip.height)
+      && clip.x >= 0 && clip.y >= 0 && clip.width > 0 && clip.height > 0;
+    if (!valid) {
+      bands.push({ clip: null, items: [entry] });
+      continue;
+    }
+    const x1 = Math.max(0, Math.floor(clip.x));
+    const y1 = Math.max(0, Math.floor(clip.y));
+    const x2 = Math.max(x1 + 1, Math.ceil(clip.x + clip.width));
+    const y2 = Math.max(y1 + 1, Math.ceil(clip.y + clip.height));
+    if (current) {
+      const nx1 = Math.min(current.x1, x1);
+      const ny1 = Math.min(current.y1, y1);
+      const nx2 = Math.max(current.x2, x2);
+      const ny2 = Math.max(current.y2, y2);
+      const gap = y1 - current.y2;
+      const height = ny2 - ny1;
+      const area = (nx2 - nx1) * height;
+      if (height <= maxHeight && gap <= maxGap && area <= maxArea) {
+        current.x1 = nx1;
+        current.y1 = ny1;
+        current.x2 = nx2;
+        current.y2 = ny2;
+        current.items.push(entry);
+        continue;
+      }
+    }
+    current = { x1, y1, x2, y2, items: [entry] };
+    bands.push(current);
+  }
+  return bands.map((band) => (band.clip === null
+    ? band
+    : {
+      clip: { x: band.x1, y: band.y1, width: band.x2 - band.x1, height: band.y2 - band.y1 },
+      items: band.items,
+    }));
+}
+
+/** Decode an 8-bit non-interlaced RGB/RGBA PNG into raw pixel bytes, yielding periodically to keep the event loop responsive. */
+export async function decodePng(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    throw new Error('invalid_png');
+  }
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
+  const idat = [];
+  while (offset + 12 <= buf.length) {
+    const length = buf.readUInt32BE(offset);
+    if (offset + 12 + length > buf.length) throw new Error('truncated_png');
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
+    const data = buf.subarray(offset + 8, offset + 8 + length);
+    if (type === 'IHDR') {
+      if (length !== 13) throw new Error('invalid_ihdr');
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+      interlace = data[12];
+    } else if (type === 'IDAT') {
+      idat.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset += 12 + length;
+  }
+  if (width < 1 || height < 1 || bitDepth !== 8 || (colorType !== 6 && colorType !== 2) || interlace !== 0) {
+    throw new Error('unsupported_png');
+  }
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  const raw = await inflateAsync(Buffer.concat(idat));
+  if (raw.length < height * (stride + 1)) throw new Error('truncated_idat');
+  const pixels = Buffer.allocUnsafe(height * stride);
+  for (let y = 0; y < height; y += 1) {
+    if (y > 0 && (y & 127) === 0) await new Promise((resolve) => setImmediate(resolve));
+    const filter = raw[y * (stride + 1)];
+    const src = y * (stride + 1) + 1;
+    const dst = y * stride;
+    if (filter === 0) {
+      raw.copy(pixels, dst, src, src + stride);
+    } else if (filter === 1) {
+      for (let i = 0; i < stride; i += 1) {
+        pixels[dst + i] = (raw[src + i] + (i >= bpp ? pixels[dst + i - bpp] : 0)) & 0xff;
+      }
+    } else if (filter === 2) {
+      for (let i = 0; i < stride; i += 1) {
+        pixels[dst + i] = (raw[src + i] + (y > 0 ? pixels[dst - stride + i] : 0)) & 0xff;
+      }
+    } else if (filter === 3) {
+      for (let i = 0; i < stride; i += 1) {
+        const a = i >= bpp ? pixels[dst + i - bpp] : 0;
+        const b = y > 0 ? pixels[dst - stride + i] : 0;
+        pixels[dst + i] = (raw[src + i] + ((a + b) >> 1)) & 0xff;
+      }
+    } else if (filter === 4) {
+      for (let i = 0; i < stride; i += 1) {
+        const a = i >= bpp ? pixels[dst + i - bpp] : 0;
+        const b = y > 0 ? pixels[dst - stride + i] : 0;
+        const c = (i >= bpp && y > 0) ? pixels[dst - stride + i - bpp] : 0;
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        const pr = pa <= pb && pa <= pc ? a : (pb <= pc ? b : c);
+        pixels[dst + i] = (raw[src + i] + pr) & 0xff;
+      }
+    } else {
+      throw new Error('unknown_filter');
+    }
+  }
+  return { width, height, bpp, colorType, pixels };
+}
+
+function pngChunk(type, data) {
+  const out = Buffer.allocUnsafe(12 + data.length);
+  out.writeUInt32BE(data.length, 0);
+  out.write(type, 4, 4, 'ascii');
+  data.copy(out, 8);
+  out.writeUInt32BE(zlib.crc32(out.subarray(4, 8 + data.length)) >>> 0, 8 + data.length);
+  return out;
+}
+
+async function encodePngCrop(decoded, x, y, w, h) {
+  const { width, bpp, colorType, pixels } = decoded;
+  const srcStride = width * bpp;
+  const rowBytes = w * bpp;
+  const raw = Buffer.allocUnsafe(h * (rowBytes + 1));
+  for (let row = 0; row < h; row += 1) {
+    const dst = row * (rowBytes + 1);
+    raw[dst] = 0;
+    const src = (y + row) * srcStride + x * bpp;
+    pixels.copy(raw, dst + 1, src, src + rowBytes);
+  }
+  const compressed = await deflateAsync(raw, { level: 3 });
+  const ihdr = Buffer.allocUnsafe(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8;
+  ihdr[9] = colorType;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  return Buffer.concat([PNG_SIGNATURE, pngChunk('IHDR', ihdr), pngChunk('IDAT', compressed), pngChunk('IEND', Buffer.alloc(0))]);
+}
+
+/**
+ * Decode a single band PNG and encode cropped sub-PNGs for each item in parallel using libuv's zlib pool.
+ * @param {Buffer} bandBytes
+ * @param {{ x: number, y: number, width: number, height: number }} bandClip
+ * @param {{ index: number, name: string, clip: { x: number, y: number, width: number, height: number } }[]} items
+ */
+export async function cropPngBand(bandBytes, bandClip, items, { concurrency = CROP_CONCURRENCY } = {}) {
+  const decoded = await decodePng(bandBytes);
+  const sx = decoded.width / bandClip.width;
+  const sy = decoded.height / bandClip.height;
+  const scale = Math.round(sx);
+  if (scale < 1 || Math.abs(sx - scale) > 0.01 || Math.abs(sy - scale) > 0.01) {
+    throw new Error('scale_mismatch');
+  }
+  const results = new Array(items.length);
+  let cursor = 0;
+  const workers = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (cursor < items.length) {
+      const pos = cursor;
+      cursor += 1;
+      const { index, name, clip } = items[pos];
+      const cx = Math.max(0, Math.round((clip.x - bandClip.x) * scale));
+      const cy = Math.max(0, Math.round((clip.y - bandClip.y) * scale));
+      const cw = Math.min(decoded.width - cx, Math.max(1, Math.round(clip.width * scale)));
+      const ch = Math.min(decoded.height - cy, Math.max(1, Math.round(clip.height * scale)));
+      if (cx >= decoded.width || cy >= decoded.height || cw < 1 || ch < 1) {
+        throw new Error('crop_out_of_bounds');
+      }
+      results[pos] = { index, name, bytes: await encodePngCrop(decoded, cx, cy, cw, ch) };
+    }
+  }));
+  return results;
+}
+
 /** Each capture wordSource named, as PNG bytes, in its order: a rectangle of the page, never larger than a page. */
 export async function wordPictures(page, pictures, timeout) {
-  const captured = [];
-  for (const { name, clip } of pictures) {
-    // fullPage: the clip is in document coordinates, so a picture below the first screen is captured where it is.
-    const bytes = await page.screenshot({ type: 'png', clip, fullPage: true, animations: 'disabled', timeout });
-    captured.push({ name, bytes });
+  if (pictures.length === 0) return [];
+  const captureOne = (clip) => page.screenshot({ type: 'png', clip, fullPage: true, animations: 'disabled', timeout });
+  if (pictures.length === 1) {
+    const { name, clip } = pictures[0];
+    return [{ name, bytes: await captureOne(clip) }];
+  }
+
+  const captured = new Array(pictures.length);
+  const bands = planPictureBands(pictures);
+  let pendingCrop = null;
+  const flushCrop = async () => {
+    if (!pendingCrop) return;
+    const { promise, items } = pendingCrop;
+    pendingCrop = null;
+    const ok = await promise;
+    if (!ok) {
+      for (const { index, name, clip } of items) {
+        captured[index] = { name, bytes: await captureOne(clip) };
+      }
+    }
+  };
+  try {
+    for (const band of bands) {
+      if (!band.clip || band.items.length === 1) {
+        await flushCrop();
+        for (const { index, name, clip } of band.items) {
+          captured[index] = { name, bytes: await captureOne(clip) };
+        }
+        continue;
+      }
+      const bandBytes = await captureOne(band.clip);
+      await flushCrop();
+      const promise = cropPngBand(bandBytes, band.clip, band.items)
+        .then((crops) => {
+          for (const { index, name, bytes } of crops) captured[index] = { name, bytes };
+          return true;
+        })
+        .catch(() => false);
+      pendingCrop = { promise, items: band.items };
+    }
+    await flushCrop();
+  } catch (error) {
+    if (pendingCrop) await pendingCrop.promise.catch(() => {});
+    throw error;
   }
   return captured;
 }
@@ -457,30 +708,45 @@ const WORKER_URL = new URL('./export-docx-worker.mjs', import.meta.url);
 const WORKER_LIMITS = Object.freeze({ maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 64 });
 
 /**
- * pandoc in a worker thread, started on first use and kept warm; terminated (and started again on the next
- * conversion) when one passes its time or fails.
+ * Pool of pandoc worker threads, started on demand and kept warm across conversions; a timed-out, aborted or
+ * crashed conversion terminates only its own worker without disturbing concurrent conversions.
  */
 export class WordConverter {
-  constructor({ workerUrl = WORKER_URL } = {}) {
+  constructor({ workerUrl = WORKER_URL, maxIdleWorkers = 2 } = {}) {
+    if (!Number.isInteger(maxIdleWorkers) || maxIdleWorkers < 0) {
+      throw new RangeError('maxIdleWorkers must be a non-negative integer');
+    }
     this.workerUrl = workerUrl;
-    this.worker = null;
+    this.maxIdleWorkers = maxIdleWorkers;
+    this.workers = new Set();
+    this.idle = [];
     this.next = 0;
     this.pending = new Map();
+    this.signalTerminations = new WeakMap();
+    this.closed = false;
+  }
+
+  get worker() {
+    return this.idle[0] ?? this.workers.values().next().value ?? null;
   }
 
   start() {
     const worker = new Worker(this.workerUrl, { resourceLimits: WORKER_LIMITS });
+    this.workers.add(worker);
     worker.on('message', ({ id, bytes, missing, code }) => {
       const job = this.pending.get(id);
       if (!job) return;
       this.settle(id);
+      if (this.workers.has(worker) && !this.closed && this.idle.length < this.maxIdleWorkers) {
+        this.idle.push(worker);
+      } else {
+        this.retireWorker(worker);
+      }
       if (code) job.reject(new WordFailed(code));
       else job.resolve({ docx: Buffer.from(bytes), missing });
     });
-    // A worker that dies (out of memory, a crash) fails what it held, and only that; the next conversion starts a
-    // new one.
     const fail = () => {
-      if (this.worker === worker) this.worker = null;
+      this.removeWorker(worker);
       for (const [id, job] of [...this.pending]) {
         if (job.worker !== worker) continue;
         this.settle(id);
@@ -489,42 +755,77 @@ export class WordConverter {
     };
     worker.on('error', fail);
     worker.on('exit', fail);
-    this.worker = worker;
     return worker;
   }
 
+  removeWorker(worker) {
+    this.workers.delete(worker);
+    const idx = this.idle.indexOf(worker);
+    if (idx >= 0) this.idle.splice(idx, 1);
+  }
+
+  retireWorker(worker) {
+    this.removeWorker(worker);
+    return worker.terminate().catch(() => {});
+  }
+
   settle(id) {
-    clearTimeout(this.pending.get(id)?.timer);
+    const job = this.pending.get(id);
+    if (!job) return;
+    clearTimeout(job.timer);
+    if (job.signal && job.onAbort) job.signal.removeEventListener('abort', job.onAbort);
     this.pending.delete(id);
   }
 
   /**
    * @param {{ html: string, pictures: { name: string, bytes: Buffer }[], language: string }} source
    * @param {number} timeoutMs the time it may take; past it the worker is terminated
+   * @param {{ signal?: AbortSignal }} [options]
    * @returns {Promise<{ docx: Buffer, missing: number }>}
    */
-  convert({ html, pictures, language }, timeoutMs) {
-    const worker = this.worker || this.start();
+  convert({ html, pictures, language }, timeoutMs, { signal } = {}) {
+    if (signal?.aborted) return Promise.reject(new WordFailed('timeout'));
+    this.closed = false;
+    const worker = this.idle.pop() || this.start();
     this.next += 1;
     const id = this.next;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const terminateFor = (code) => {
+        if (!this.pending.has(id)) return;
         this.settle(id);
-        reject(new WordFailed('timeout'));
-        if (this.worker === worker) this.worker = null;
-        worker.terminate().catch(() => {});
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer, worker });
-      const images = pictures.map(({ name, bytes }) => ({ name, bytes: new Uint8Array(bytes) }));
-      worker.postMessage({ id, html, images, metadata: { lang: language } });
+        const done = this.retireWorker(worker);
+        if (signal) this.signalTerminations.set(signal, done);
+        reject(new WordFailed(code));
+      };
+      const timer = setTimeout(() => terminateFor('timeout'), timeoutMs);
+      const onAbort = signal ? () => terminateFor('timeout') : null;
+      if (signal && onAbort) signal.addEventListener('abort', onAbort, { once: true });
+      this.pending.set(id, { resolve, reject, timer, worker, signal, onAbort });
+      try {
+        const images = pictures.map(({ name, bytes }) => ({ name, bytes: new Uint8Array(bytes) }));
+        worker.postMessage({ id, html, images, metadata: { lang: language } });
+      } catch {
+        terminateFor('worker_died');
+      }
     });
   }
 
-  /** Ends the worker and fails what it holds (a render that passed its deadline); the next conversion starts a
-   * new one. */
+  /** Wait for any worker terminated by signal to finish exiting. */
+  async waitForAbort(signal) {
+    const pending = signal ? this.signalTerminations.get(signal) : null;
+    if (pending) await pending;
+  }
+
+  /** Ends all workers and fails pending jobs; the next conversion starts a fresh worker. */
   async close() {
-    const { worker } = this;
-    this.worker = null;
-    if (worker) await worker.terminate().catch(() => {});
+    this.closed = true;
+    const all = [...this.workers];
+    this.workers.clear();
+    this.idle.length = 0;
+    for (const [id, job] of [...this.pending]) {
+      this.settle(id);
+      job.reject(new WordFailed('worker_died'));
+    }
+    await Promise.all(all.map((worker) => worker.terminate().catch(() => {})));
   }
 }
