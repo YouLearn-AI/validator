@@ -284,18 +284,19 @@ function findDelimiterAtPosition(
   return null;
 }
 
+function buildDelimiterRegex(delimiters) {
+  return new RegExp(
+    "(" + delimiters.map((x) => escapeRegex(x.left)).join("|") + ")"
+  );
+}
+
 /**
  * The delimiters' math in `text`, checked from `start` until `errors` holds `maxErrors`; returns where the scan
  * stopped. A delimiter's math is checked with KaTeX, a KaTeX environment whole. Quotes in the errors come from
  * `quoted`, a text of the same length (the original, when `text` blanks some of it out).
  */
-function scanDelimiters(text, delimiters, errors, maxErrors, quoted = text) {
+function scanDelimiters(text, delimiters, errors, maxErrors, quoted = text, regexLeft = buildDelimiterRegex(delimiters)) {
   let position = 0;
-
-  // Create regex for finding opening delimiters
-  const regexLeft = new RegExp(
-    "(" + delimiters.map((x) => escapeRegex(x.left)).join("|") + ")"
-  );
 
   // Each pass must start past the previous one; an empty delimiter would start every pass at the same place.
   // The closing scan (findClose) always moves forward.
@@ -353,6 +354,10 @@ function scanDelimiters(text, delimiters, errors, maxErrors, quoted = text) {
   return position;
 }
 
+function parseKatex(math, displayMode) {
+  katex.__parse(math, { displayMode, throwOnError: true, strict: KATEX_STRICT });
+}
+
 /**
  * The error for the math `text` holds from `start` to `end`, `math` as KaTeX is given it, or null when KaTeX draws
  * it. Math over MAX_MATH_LENGTH or holding a macro definition is null unread: KaTeX's time on it has no bound.
@@ -360,7 +365,7 @@ function scanDelimiters(text, delimiters, errors, maxErrors, quoted = text) {
 function mathError(text, start, end, math, displayMode, hint = "") {
   if (math.length > MAX_MATH_LENGTH || MACRO_DEFINITION.test(math)) return null;
   try {
-    katex.renderToString(math, { displayMode, throwOnError: true, strict: KATEX_STRICT });
+    parseKatex(math, displayMode);
     return null;
   } catch (error) {
     return katexError(text, start, end, error.message, hint);
@@ -444,6 +449,7 @@ const PROSE_DELIMITERS = defaultDelimiters.filter(({ left }) => {
   const name = ENVIRONMENT_OPENER.exec(left)?.[1];
   return left !== "\\(" && left !== "\\[" && !(name && (KATEX_ENVIRONMENTS.has(name) || APPS_DRAWN_BARE.has(name)));
 });
+const PROSE_REGEX_LEFT = buildDelimiterRegex(PROSE_DELIMITERS);
 
 /**
  * The text checked as the web and mobile apps draw it (ops I-1237). Math they draw is checked with KaTeX as they
@@ -510,7 +516,7 @@ function validateAsAppsDraw(text) {
   if (errors.length < limit) {
     const outside = blankOut(text, blanked);
     const end = stoppedEarly ? proseStart : text.length;
-    scanDelimiters(outside.slice(0, end), PROSE_DELIMITERS, errors, limit, text);
+    scanDelimiters(outside.slice(0, end), PROSE_DELIMITERS, errors, limit, text, PROSE_REGEX_LEFT);
   }
   // Every opener the stop counted sat in a citation (one outside would be an error above), so name the stop itself:
   // a text the check did not finish is not valid. The backend's repair skips this error (its quote does not match its
@@ -588,11 +594,7 @@ export function validateLatexUsingSplitter(
       if (chunk.type === "math") {
         // Validate this LaTeX chunk with KaTeX
         try {
-          katex.renderToString(chunk.data, {
-            displayMode: chunk.display,
-            throwOnError: true,
-            strict: KATEX_STRICT,
-          });
+          parseKatex(chunk.data, chunk.display);
         } catch (katexError) {
           const chunkLength = chunk.rawData?.length || chunk.data.length;
           errors.push({

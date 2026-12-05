@@ -35,3 +35,39 @@ test('a middle dot in math mode still passes, and an unknown command still fails
   assert.equal(broken.errors.length, 1);
   assert.match(broken.errors[0].message, /Undefined control sequence: \\oops/);
 });
+
+test('katex.__parse matches katex.renderToString error parity across valid and invalid inputs', () => {
+  const cases = [
+    ['x = \\frac{a}{b}', false],
+    ['x = \\frac{a{b}', false],
+    ['\\begin{align}a &= b\\end{align}', true],
+    ['\\begin{align}a &= b\\end{align}', false],
+    ['\\begin{foo}x\\end{foo}', true],
+    ['\\tag{1} x=1', false],
+    ['\\tag{1} x=1', true],
+    ['\\kern 1foo', false],
+    ['\\bigl\\invalid', false],
+    ['\\left x \\right )', false],
+    ['\\begin{array}{z}a\\end{array}', true],
+    ['\\begin{array}{l}a & b\\end{array}', true],
+    ['\\htmlData{bad}{x}', false],
+    ['\\text{a·b 공헌이익률}', false],
+    ['\\notacommand', false],
+    ['\\begin{cases} x & x > 0 \\\\ -x & x \\le 0 \\end{cases}', true],
+  ];
+  const run = (fn, expr, displayMode) => {
+    try {
+      fn(expr, { displayMode, throwOnError: true, strict: 'ignore' });
+      return null;
+    } catch (error) {
+      return error.message;
+    }
+  };
+  for (const [expr, displayMode] of cases) {
+    assert.equal(
+      run(katex.__parse, expr, displayMode),
+      run(katex.renderToString, expr, displayMode),
+      `parity mismatch for displayMode=${displayMode}: ${expr}`,
+    );
+  }
+});

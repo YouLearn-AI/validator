@@ -13,19 +13,19 @@ global.Node = window.Node;
 // Import mermaid after DOM is set up
 const mermaid = (await import('mermaid')).default;
 
+// Initialize once at module load; mermaid.parse resets currentConfig from siteConfig on each call
+mermaid.initialize({
+  startOnLoad: false,
+  securityLevel: 'loose',
+  theme: 'default',
+});
+
 export async function validateDiagramSyntax(diagramText) {
   if (typeof diagramText !== 'string' || diagramText.trim().length === 0) {
     return { valid: false, error: 'Body must include a non-empty "diagram" string' };
   }
 
   try {
-    // Initialize mermaid with loose security to avoid DOMPurify dependency
-    mermaid.initialize({ 
-      startOnLoad: false, 
-      securityLevel: 'loose',
-      theme: 'default'
-    });
-    
     // mermaid.parse validates syntax without rendering
     await mermaid.parse(diagramText);
     return { valid: true };

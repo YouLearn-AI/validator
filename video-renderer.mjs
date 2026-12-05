@@ -310,7 +310,7 @@ function run(command, args, { signal, onStdout } = {}) {
  * same answer on every machine: ffmpeg's area scaling did not (5.1 on x86-64 left 96 of 128 blocks of an all-zero
  * frame at 5, so a static page counted as moving, ops I-609).
  */
-export function blockCounter({ width, height, grid, luma, blockShare }) {
+function motionCounter({ width, height, grid, luma, blockShare }) {
   const size = width * height;
   const cells = grid.cols * grid.rows;
   const colOf = Uint16Array.from({ length: width }, (_, x) => Math.floor((x * grid.cols) / width));
@@ -320,21 +320,26 @@ export function blockCounter({ width, height, grid, luma, blockShare }) {
   let previous = null;
   let current = new Uint8Array(size);
   let filled = 0;
-  const counts = [];
+  const blocks = [];
+  const ydif = [];
   const changed = new Uint32Array(cells);
   const compare = () => {
     if (previous) {
       changed.fill(0);
+      let difSum = 0;
       for (let y = 0, i = 0; y < height; y += 1) {
         const row = rowOf[y];
         for (let x = 0; x < width; x += 1, i += 1) {
           const d = current[i] - previous[i];
-          if (d > luma || d < -luma) changed[row + colOf[x]] += 1;
+          const ad = d < 0 ? -d : d;
+          difSum += ad;
+          if (ad > luma) changed[row + colOf[x]] += 1;
         }
       }
       let n = 0;
       for (let b = 0; b < cells; b += 1) if (changed[b] > blockShare * pixels[b]) n += 1;
-      counts.push(n);
+      blocks.push(n);
+      ydif.push(difSum / size);
     }
     const spare = previous ?? new Uint8Array(size);
     previous = current;
@@ -353,18 +358,26 @@ export function blockCounter({ width, height, grid, luma, blockShare }) {
     },
     done() {
       if (filled !== 0) throw new Error('The luma planes ended inside a frame');
-      return counts;
+      return { ydif, blocks };
     },
+  };
+}
+
+export function blockCounter(opts) {
+  const counter = motionCounter(opts);
+  return {
+    push(chunk) { counter.push(chunk); },
+    done() { return counter.done().blocks; },
   };
 }
 
 // The first JPEG_HEAD_BYTES of a file, where a JPEG's frame header is (Chromium's: within the first kilobyte).
 const JPEG_HEAD_BYTES = 65_536;
-async function readHead(file) {
+async function readHead(file, scratch) {
   const handle = await fs.open(file, 'r');
   try {
-    const { buffer, bytesRead } = await handle.read(Buffer.alloc(JPEG_HEAD_BYTES), 0, JPEG_HEAD_BYTES, 0);
-    return buffer.subarray(0, bytesRead);
+    const { bytesRead } = await handle.read(scratch, 0, scratch.length, 0);
+    return scratch.subarray(0, bytesRead);
   } finally {
     await handle.close();
   }
@@ -382,32 +395,61 @@ function jpegSize(buffer) {
   throw new Error('A frame has no JPEG frame header');
 }
 
-/**
- * The motion of the frames in `dir` (exported for its tests), frame by frame from the second: `ydif`, the mean
- * absolute luma change from the frame before (0-255), and `blocks` (blockCounter). For the blocks ffmpeg only
- * decodes each frame and copies out its luma plane (extractplanes, no scaling or conversion). Every frame must have
- * the first one's size: ffmpeg would scale a frame of another size to it, and the planes would no longer compare.
- */
-export async function motionOf(ffmpeg, dir, fps, { luma, blockShare, grid }, signal) {
+async function checkFrameSizes(dir) {
   const names = (await fs.readdir(dir)).filter((n) => /^f\d{4}\.jpg$/.test(n)).sort();
+  const scratch = Buffer.allocUnsafe(JPEG_HEAD_BYTES);
   let width = 0;
   let height = 0;
   for (const name of names) {
-    const size = jpegSize(await readHead(path.join(dir, name)));
+    const size = jpegSize(await readHead(path.join(dir, name), scratch));
     if (!width) ({ width, height } = size);
     else if (size.width !== width || size.height !== height) throw new Error('The frames differ in size');
   }
   if (!width || !height) throw new Error('No frames to measure');
+  return { width, height, count: names.length };
+}
+
+/**
+ * The motion of the frames in `dir` (exported for its tests), frame by frame from the second: `ydif`, the mean
+ * absolute luma change from the frame before (0-255), and `blocks` (blockCounter). A single ffmpeg decode extracts
+ * each frame's luma plane (extractplanes, no scaling or conversion), and motionCounter computes both ydif and blocks
+ * in one pixel pass. Every frame must have the first one's size: ffmpeg would scale a frame of another size to it,
+ * and the planes would no longer compare.
+ */
+export async function motionOf(ffmpeg, dir, fps, { luma, blockShare, grid }, signal) {
+  const { width, height } = await checkFrameSizes(dir);
   const input = ['-hide_banner', '-loglevel', 'error', '-framerate', String(fps), '-i', path.join(dir, 'f%04d.jpg')];
-  const ydif = [...(await run(ffmpeg, [...input,
-    '-vf', 'signalstats,metadata=mode=print:key=lavfi.signalstats.YDIF:file=-', '-f', 'null', '-'], { signal }))
-    .matchAll(/lavfi\.signalstats\.YDIF=([0-9.]+)/g)].map((m) => Number(m[1]));
-  const counter = blockCounter({ width, height, grid, luma, blockShare });
+  const counter = motionCounter({ width, height, grid, luma, blockShare });
   await run(ffmpeg, [...input, '-vf', 'extractplanes=y', '-f', 'rawvideo', '-'], { signal, onStdout: (d) => counter.push(d) });
-  const blocks = counter.done();
-  // signalstats gives the first frame a YDIF of 0; the blocks start at the second frame.
-  if (blocks.length !== ydif.length - 1) throw new Error('The two motion passes saw different frames');
-  return { ydif: ydif.slice(1), blocks };
+  return counter.done();
+}
+
+function buildEncodeArgs(dir, frames, fps, o, { withMotion = false } = {}) {
+  const fade = Math.max(1, Math.round(o.fadeSeconds * fps)) / fps;
+  const offset = ((frames - 1) / fps - fade).toFixed(6);
+  const tail = (fade + 1 / fps).toFixed(6);
+  const out = path.join(dir, 'clip.mp4');
+  const encodeInput = withMotion ? '[enc]' : '[0:v]';
+  const graph = [
+    ...(withMotion ? ['[0:v]split=2[motion][enc]', '[motion]extractplanes=y[y]'] : []),
+    // JPEG frames are full range; players expect the limited range of yuv420p (else the clip is yuvj420p).
+    `${encodeInput}scale=in_range=pc:out_range=tv,settb=1/${fps},format=yuv444p[a]`,
+    `[1:v]scale=in_range=pc:out_range=tv,settb=1/${fps},format=yuv444p,trim=duration=${tail}[b]`,
+    `[a][b]xfade=transition=fade:duration=${fade.toFixed(6)}:offset=${offset},format=yuv420p[v]`,
+  ].join(';');
+  const args = [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-framerate', String(fps), '-i', path.join(dir, 'f%04d.jpg'),
+    '-loop', '1', '-framerate', String(fps), '-i', path.join(dir, 'f0000.jpg'),
+    '-filter_complex', graph,
+    ...(withMotion ? ['-map', '[y]', '-f', 'rawvideo', 'pipe:1'] : []),
+    '-map', '[v]', '-frames:v', String(frames),
+    '-c:v', 'libx264', '-profile:v', 'high', '-preset', o.preset, '-crf', String(o.crf), '-tune', 'animation',
+    // A ceiling for pages full of noise: 4 s at 4 Mbit/s is about 2 MB, under iMessage's 10 MB.
+    '-maxrate', o.maxrate, '-bufsize', o.bufsize,
+    '-r', String(fps), '-movflags', '+faststart', '-an', out,
+  ];
+  return { args, out };
 }
 
 /**
@@ -418,27 +460,22 @@ export async function motionOf(ffmpeg, dir, fps, { luma, blockShare, grid }, sig
  * fading-in input needs one frame past the fade for xfade to reach it.
  */
 export async function encodeLoop(ffmpeg, dir, frames, fps, o, signal) {
-  const fade = Math.max(1, Math.round(o.fadeSeconds * fps)) / fps;
-  const offset = ((frames - 1) / fps - fade).toFixed(6);
-  const tail = (fade + 1 / fps).toFixed(6);
-  const out = path.join(dir, 'clip.mp4');
-  const graph = [
-    // JPEG frames are full range; players expect the limited range of yuv420p (else the clip is yuvj420p).
-    `[0:v]scale=in_range=pc:out_range=tv,settb=1/${fps},format=yuv444p[a]`,
-    `[1:v]scale=in_range=pc:out_range=tv,settb=1/${fps},format=yuv444p,trim=duration=${tail}[b]`,
-    `[a][b]xfade=transition=fade:duration=${fade.toFixed(6)}:offset=${offset},format=yuv420p[v]`,
-  ].join(';');
-  await run(ffmpeg, [
-    '-hide_banner', '-loglevel', 'error', '-y',
-    '-framerate', String(fps), '-i', path.join(dir, 'f%04d.jpg'),
-    '-loop', '1', '-framerate', String(fps), '-i', path.join(dir, 'f0000.jpg'),
-    '-filter_complex', graph, '-map', '[v]', '-frames:v', String(frames),
-    '-c:v', 'libx264', '-profile:v', 'high', '-preset', o.preset, '-crf', String(o.crf), '-tune', 'animation',
-    // A ceiling for pages full of noise: 4 s at 4 Mbit/s is about 2 MB, under iMessage's 10 MB.
-    '-maxrate', o.maxrate, '-bufsize', o.bufsize,
-    '-r', String(fps), '-movflags', '+faststart', '-an', out,
-  ], { signal });
+  const { args, out } = buildEncodeArgs(dir, frames, fps, o);
+  await run(ffmpeg, args, { signal });
   return fs.readFile(out);
+}
+
+/**
+ * Single-pass JPEG decode: extracts raw luma frames for motion metrics (ydif + blocks) while simultaneously
+ * encoding the looping H.264 clip from the same decoded frame stream.
+ */
+async function encodeAndMeasureLoop(ffmpeg, dir, frames, fps, o, { luma, blockShare, grid }, signal) {
+  const { width, height } = await checkFrameSizes(dir);
+  const counter = motionCounter({ width, height, grid, luma, blockShare });
+  const { args, out } = buildEncodeArgs(dir, frames, fps, o, { withMotion: true });
+  await run(ffmpeg, args, { signal, onStdout: (d) => counter.push(d) });
+  const { ydif, blocks } = counter.done();
+  return { ydif, blocks, out };
 }
 
 class StepTimeout extends Error {}
@@ -682,9 +719,13 @@ export function createVideoRenderer(guardedBrowser, { ffmpeg = process.env.FFMPE
       await fs.rename(path.join(dir, tickName(tick)), path.join(dir, frameName(i)));
     }
 
-    progress.stage = 'motion';
-    const { ydif, blocks } = await motionOf(ffmpeg, dir, fps,
-      { luma: o.motionPixelLuma, blockShare: o.motionBlockShare, grid: o.motionGrid }, signal);
+    const tEncode = Date.now();
+    progress.stage = 'encode';
+    const { ydif, blocks, out } = await encodeAndMeasureLoop(
+      ffmpeg, dir, kept.length, fps, o,
+      { luma: o.motionPixelLuma, blockShare: o.motionBlockShare, grid: o.motionGrid },
+      signal,
+    );
     const movingFrames = ydif.filter((v, i) => v > o.motionThreshold || blocks[i] >= o.motionMinBlocks).length;
     const motion = {
       maxYdif: Math.max(0, ...ydif), maxBlocks: Math.max(0, ...blocks), movingFrames, threshold: o.motionThreshold,
@@ -694,9 +735,7 @@ export function createVideoRenderer(guardedBrowser, { ffmpeg = process.env.FFMPE
       return { video: null, frame: frame0Jpeg, reason: 'no_motion', meta: { ...meta, totalMs: Date.now() - t0 } };
     }
     scope.check();
-    const tEncode = Date.now();
-    progress.stage = 'encode';
-    const video = await encodeLoop(ffmpeg, dir, kept.length, fps, o, signal);
+    const video = await fs.readFile(out);
     const done = { ...meta, encodeMs: Date.now() - tEncode, totalMs: Date.now() - t0, bytes: video.length };
     if (video.length > o.maxBytes) return { video: null, frame: frame0Jpeg, reason: 'too_large', meta: done };
     return { video, frame: frame0Jpeg, reason: null, meta: done };

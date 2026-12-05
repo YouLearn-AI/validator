@@ -957,6 +957,15 @@ describe('video renderer teardown', { timeout: 120_000 }, () => {
         const moving = await motionOf(FFMPEG, dir, 30, opts);
         assert.equal(moving.blocks.length, 1);
         assert.ok(moving.blocks[0] > o.motionMinBlocks, JSON.stringify(moving));
+        const ref = spawnSync(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-framerate', '30', '-i', path.join(dir, 'f%04d.jpg'),
+          '-vf', 'signalstats,metadata=mode=print:key=lavfi.signalstats.YDIF:file=-', '-f', 'null', '-'], { encoding: 'utf8' });
+        assert.equal(ref.status, 0, ref.stderr);
+        // signalstats emits YDIF=0 for frame 0; motionOf returns inter-frame diffs starting from frame 1.
+        const refYdif = [...ref.stdout.matchAll(/lavfi\.signalstats\.YDIF=([0-9.]+)/g)].map((m) => Number(m[1])).slice(1);
+        assert.equal(moving.ydif.length, refYdif.length);
+        for (let i = 0; i < refYdif.length; i += 1) {
+          assert.ok(Math.abs(moving.ydif[i] - refYdif[i]) < 1e-5, `ydif[${i}]: ${moving.ydif[i]} vs ${refYdif[i]}`);
+        }
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }
