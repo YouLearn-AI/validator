@@ -16,19 +16,21 @@ function listen(server) {
 const page = (body) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head><body style="margin:0;font:16px sans-serif">${body}</body></html>`;
 
 describe('layout-check adaptive early-exit and concurrency helpers (no browser)', () => {
-  test('parseCheckMaxConcurrency accepts positive integers and falls back on invalid input', () => {
+  test('parseCheckMaxConcurrency accepts positive integers, clamps above max, and falls back on invalid input', () => {
     const warns = [];
     const log = { warn: (m) => warns.push(m) };
     assert.equal(parseCheckMaxConcurrency(undefined, 2, { log }), 2);
     assert.equal(parseCheckMaxConcurrency('3', 2, { log }), 3);
     assert.equal(warns.length, 0);
+    assert.equal(parseCheckMaxConcurrency('50', 2, { log }), 4);
+    assert.equal(warns.length, 1);
     for (const bad of ['0', '-2', '2.5', 'invalid']) {
       assert.equal(parseCheckMaxConcurrency(bad, 2, { log }), 2, bad);
     }
-    assert.equal(warns.length, 4);
+    assert.equal(warns.length, 5);
   });
 
-  test('isSampleSettled requires zero DOM/canvas mutations, zero running animations, loaded fonts and identical findings', () => {
+  test('isSampleSettled requires unchanged DOM/canvas counters, zero running animations/timers, loaded fonts and identical findings', () => {
     const baseRaw = {
       W: 390,
       H: 844,
@@ -37,6 +39,7 @@ describe('layout-check adaptive early-exit and concurrency helpers (no browser)'
       canvasOps: 12,
       observerActive: true,
       runningAnims: 0,
+      pendingTimers: 0,
       fontsLoaded: true,
       findings: [],
     };
@@ -47,6 +50,7 @@ describe('layout-check adaptive early-exit and concurrency helpers (no browser)'
     assert.equal(isSampleSettled(a, sanitizeSample({ ...baseRaw, domMut: 4 })), false, 'DOM mutation');
     assert.equal(isSampleSettled(a, sanitizeSample({ ...baseRaw, canvasOps: 13 })), false, 'canvas draw');
     assert.equal(isSampleSettled(a, sanitizeSample({ ...baseRaw, runningAnims: 1 })), false, 'running animation');
+    assert.equal(isSampleSettled(a, sanitizeSample({ ...baseRaw, pendingTimers: 1 })), false, 'pending timer');
     assert.equal(isSampleSettled(a, sanitizeSample({ ...baseRaw, observerActive: false })), false, 'observer inactive');
     assert.equal(isSampleSettled(a, sanitizeSample({ ...baseRaw, fontsLoaded: false })), false, 'fonts loading');
     assert.equal(isSampleSettled(a, sanitizeSample({ ...baseRaw, scrollW: 450 })), false, 'page width changed');
@@ -55,6 +59,45 @@ describe('layout-check adaptive early-exit and concurrency helpers (no browser)'
       ...baseRaw,
       findings: [{ type: 'overlap', kind: 'html+html', text: 'A | B', box: [0, 0, 20, 20] }],
     })), false, 'findings changed');
+  });
+
+  test('stalled teardown waits for a healthy concurrent check to finish before resetting the shared browser', async () => {
+    const events = [];
+    let contextCalls = 0;
+    let releaseHealthy;
+    const healthyGate = new Promise((resolve) => { releaseHealthy = resolve; });
+    const fakeBrowser = {
+      running: () => true,
+      browser: async () => ({}),
+      async newContext() {
+        contextCalls += 1;
+        if (contextCalls === 1) {
+          // Stalled check: never resolves newContext so teardown stalls past teardownMs.
+          return new Promise(() => {});
+        }
+        // Healthy check: wait until the stalled check hits teardown, then fail fast cleanly to release its slot.
+        await healthyGate;
+        events.push('healthy_done');
+        throw new Error('healthy_complete');
+      },
+      async reset() {
+        events.push('browser_reset');
+      },
+    };
+    const check = createLayoutChecker(fakeBrowser, {
+      options: { maxConcurrency: 2, deadlineMs: 80, teardownMs: 250 },
+      log: silent,
+    });
+    const stalled = check({ html: page('<p>stalled</p>'), widths: [390] });
+    const healthy = check({ html: page('<p>healthy</p>'), widths: [390] }).catch(() => {});
+    // Once stalled enters teardown and starts waiting for drain, new checks are refused with CheckBusy.
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    await assert.rejects(check({ html: page('<p>third</p>'), widths: [390] }), CheckBusy);
+    releaseHealthy();
+    const res = await stalled;
+    await healthy;
+    assert.equal(res.status, 'timed_out');
+    assert.deepEqual(events, ['healthy_done', 'browser_reset']);
   });
 
   test('createLayoutChecker rejects invalid maxConcurrency and earlyExitSettled options', () => {
@@ -94,6 +137,8 @@ describe('layout-check adaptive early-exit and multi-context concurrency (Chromi
       })();
     </script>`);
 
+    // Warm Chromium first so rEarly vs rFull compares sampling time, not browser launch time.
+    await browser.browser();
     const earlyChecker = createLayoutChecker(browser, { options: { ...opts, earlyExitSettled: true }, log: silent });
     const fullChecker = createLayoutChecker(browser, { options: { ...opts, earlyExitSettled: false }, log: silent });
 
@@ -101,8 +146,8 @@ describe('layout-check adaptive early-exit and multi-context concurrency (Chromi
     const rFull = await fullChecker({ html: cleanHtml, widths: [390] });
     assert.equal(rEarly.status, 'ok');
     assert.deepEqual(rEarly.findings, []);
-    assert.ok(rEarly.timings.total_ms + 400 < rFull.timings.total_ms,
-      `expected early exit (${rEarly.timings.total_ms}ms) to beat full (${rFull.timings.total_ms}ms) by >400ms`);
+    assert.ok(rEarly.timings.total_ms + 500 < rFull.timings.total_ms,
+      `expected early exit (${rEarly.timings.total_ms}ms) to beat full (${rFull.timings.total_ms}ms) by >500ms`);
 
     // Animated canvas page must NOT early-exit: keeps taking all 3 samples.
     const rAnim = await earlyChecker({ html: animHtml, widths: [390] });
@@ -110,13 +155,36 @@ describe('layout-check adaptive early-exit and multi-context concurrency (Chromi
     const overlap = rAnim.findings.find((f) => f.type === 'overlap');
     assert.ok(overlap, JSON.stringify(rAnim.findings));
     assert.equal(overlap.seen, 3, 'animated page ran all 3 samples');
+
+    // A page with a pending setTimeout firing after sample 1 must NOT early-exit so the late wide layout is caught.
+    const lateTimerHtml = page(`<p style="margin:20px">Initially narrow</p><script>
+      setTimeout(() => {
+        const div = document.createElement('div');
+        div.style.cssText = 'width:620px;height:40px;background:#eee';
+        div.textContent = 'Late wide element';
+        document.body.append(div);
+      }, 950);
+    </script>`);
+    const rLate = await earlyChecker({ html: lateTimerHtml, widths: [390] });
+    assert.equal(rLate.status, 'ok');
+    assert.equal(rLate.widths['390'].wide, true, 'pending setTimeout prevented early exit and caught late overflow');
+    assert.ok(rLate.findings.some((f) => f.type === 'wide'), JSON.stringify(rLate.findings));
   });
 
   test('maxConcurrency: 2 runs two checks concurrently, returns 503 CheckBusy for a third, and releases slots cleanly', async () => {
-    const checkLayout = createLayoutChecker(browser, {
+    const rawCheck = createLayoutChecker(browser, {
       options: { samplesMs: [300, 600, 900], controlWatchMs: 300, loadTimeoutMs: 4000, deadlineMs: 15_000, maxConcurrency: 2 },
       log: silent,
     });
+    let entered = 0;
+    let bothStarted;
+    const twoInFlight = new Promise((resolve) => { bothStarted = resolve; });
+    const checkLayout = (arg) => {
+      const promise = rawCheck(arg);
+      entered += 1;
+      if (entered === 2) bothStarted();
+      return promise;
+    };
     const html = page('<p style="margin:20px">Hello world</p>');
     const app = createCheckApp({ checkLayout, key: 'k', log: silent });
     const server = http.createServer(app);
@@ -129,10 +197,10 @@ describe('layout-check adaptive early-exit and multi-context concurrency (Chromi
     try {
       const p1 = post();
       const p2 = post();
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      const p3 = await post();
-      assert.equal(p3.status, 503);
-      assert.equal(p3.headers.get('retry-after'), '5');
+      await twoInFlight;
+      const r3 = await post();
+      assert.equal(r3.status, 503);
+      assert.equal(r3.headers.get('retry-after'), '5');
       const [r1, r2] = await Promise.all([p1, p2]);
       assert.equal(r1.status, 200);
       assert.equal(r2.status, 200);

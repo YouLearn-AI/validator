@@ -6,7 +6,7 @@ import { unzipSync } from 'fflate';
 import { GuardedBrowser } from '../guarded-browser.mjs';
 import { createExportApp } from '../export-app.mjs';
 import {
-  cropPngBand, DOCX_MAGIC, planPictureBands, WordConverter, wordPictures,
+  cropPngBand, decodePng, DOCX_MAGIC, planPictureBands, WordConverter, wordPictures,
 } from '../export-docx.mjs';
 import {
   cacheTtlForResponse, createExportAssetCache, createExportRenderer, ExportBusy, ExportTimeout,
@@ -20,7 +20,7 @@ function listen(server) {
 }
 
 describe('export asset cache and concurrency helpers (no browser)', () => {
-  test('parseMaxConcurrency accepts positive integers and falls back safely on invalid values', () => {
+  test('parseMaxConcurrency accepts positive integers, clamps above max, and falls back safely on invalid values', () => {
     const warns = [];
     const log = { warn: (m) => warns.push(m) };
     assert.equal(parseMaxConcurrency(undefined, 2, { log }), 2);
@@ -28,10 +28,12 @@ describe('export asset cache and concurrency helpers (no browser)', () => {
     assert.equal(parseMaxConcurrency('3', 2, { log }), 3);
     assert.equal(parseMaxConcurrency(' 4 ', 2, { log }), 4);
     assert.equal(warns.length, 0);
+    assert.equal(parseMaxConcurrency('50', 2, { log }), 4);
+    assert.equal(warns.length, 1);
     for (const bad of ['0', '-1', '1.5', 'abc', '2px', 'NaN']) {
       assert.equal(parseMaxConcurrency(bad, 2, { log }), 2, bad);
     }
-    assert.equal(warns.length, 6);
+    assert.equal(warns.length, 7);
   });
 
   test('sanitizeCachedHeaders strips wire-encoding, hop-by-hop and cookie headers and sets exact content-length', () => {
@@ -67,7 +69,17 @@ describe('export asset cache and concurrency helpers (no browser)', () => {
         url: 'https://app.youlearn.ai/assets/katex/fonts/KaTeX_Main.woff2',
         resourceType: 'font',
         status: 200,
-        headers: {},
+        headers: { vary: 'Accept-Encoding' },
+      }, opts),
+      300_000,
+    );
+    // Non-immutable static assets cap max-age at defaultTtlMs, not immutableTtlMs.
+    assert.equal(
+      cacheTtlForResponse({
+        url: 'https://app.youlearn.ai/assets/print.css',
+        resourceType: 'stylesheet',
+        status: 200,
+        headers: { 'cache-control': 'public, max-age=86400' },
       }, opts),
       300_000,
     );
@@ -98,6 +110,8 @@ describe('export asset cache and concurrency helpers (no browser)', () => {
       { status: 200, headers: { 'cache-control': 'max-age=0' } },
       { status: 200, headers: { 'set-cookie': 'a=1' } },
       { status: 200, headers: { vary: '*' } },
+      { status: 200, headers: { vary: 'Accept-Language' } },
+      { status: 200, headers: { vary: 'Accept-Encoding, Cookie' } },
     ]) {
       assert.equal(
         cacheTtlForResponse({
@@ -323,9 +337,12 @@ window.__youlearnExportRender = async (doc) => {
       assert.equal(banded.length, serial.length);
       for (let i = 0; i < serial.length; i += 1) {
         assert.equal(banded[i].name, serial[i].name);
-        // Decode both via cropPngBand roundtrip check: verify exact dimensions and pixel bytes.
-        assert.equal(banded[i].bytes.readUInt32BE(16), serial[i].bytes.readUInt32BE(16), `width ${i}`);
-        assert.equal(banded[i].bytes.readUInt32BE(20), serial[i].bytes.readUInt32BE(20), `height ${i}`);
+        const expected = await decodePng(serial[i].bytes);
+        const actual = await decodePng(banded[i].bytes);
+        assert.equal(actual.width, expected.width, `width ${i}`);
+        assert.equal(actual.height, expected.height, `height ${i}`);
+        assert.equal(actual.colorType, expected.colorType, `colorType ${i}`);
+        assert.ok(actual.pixels.equals(expected.pixels), `pixels mismatch at ${i}`);
       }
       // Also verify cropPngBand throws on scale mismatch so fallback triggers safely.
       await assert.rejects(
@@ -339,12 +356,21 @@ window.__youlearnExportRender = async (doc) => {
 
   test('maxConcurrency: 2 runs two exports in parallel, returns 503 ExportBusy for a third, and releases slots on completion', async () => {
     delayMs = 250;
-    const render = createExportRenderer(browser, {
+    const rawRender = createExportRenderer(browser, {
       printUrl: `http://127.0.0.1:${port}/export-print`,
       word,
       log: silent,
       options: { maxConcurrency: 2 },
     });
+    let entered = 0;
+    let bothStarted;
+    const twoInFlight = new Promise((resolve) => { bothStarted = resolve; });
+    const render = (d, fmt) => {
+      const promise = rawRender(d, fmt);
+      entered += 1;
+      if (entered === 2) bothStarted();
+      return promise;
+    };
     const app = createExportApp({ render, key: 'k', log: silent });
     const appServer = http.createServer(app);
     const appPort = await listen(appServer);
@@ -357,10 +383,10 @@ window.__youlearnExportRender = async (doc) => {
     try {
       const p1 = post();
       const p2 = post();
-      await new Promise((resolve) => setTimeout(resolve, 60));
-      const p3 = await post();
-      assert.equal(p3.status, 503);
-      assert.equal(p3.headers.get('retry-after'), '5');
+      await twoInFlight;
+      const r3 = await post();
+      assert.equal(r3.status, 503);
+      assert.equal(r3.headers.get('retry-after'), '5');
       const [r1, r2] = await Promise.all([p1, p2]);
       assert.equal(r1.status, 200);
       assert.equal(r2.status, 200);

@@ -316,7 +316,8 @@ export function planPictureBands(pictures, {
     }));
 }
 
-async function decodePng(buf) {
+/** Decode an 8-bit non-interlaced RGB/RGBA PNG into raw pixel bytes, yielding periodically to keep the event loop responsive. */
+export async function decodePng(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
     throw new Error('invalid_png');
   }
@@ -355,6 +356,7 @@ async function decodePng(buf) {
   if (raw.length < height * (stride + 1)) throw new Error('truncated_idat');
   const pixels = Buffer.allocUnsafe(height * stride);
   for (let y = 0; y < height; y += 1) {
+    if (y > 0 && (y & 127) === 0) await new Promise((resolve) => setImmediate(resolve));
     const filter = raw[y * (stride + 1)];
     const src = y * (stride + 1) + 1;
     const dst = y * stride;

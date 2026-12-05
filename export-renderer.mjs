@@ -31,6 +31,7 @@ export const EXPORT_FORMATS = Object.freeze({
 });
 
 export const DEFAULT_EXPORT_SERVER_CONCURRENCY = 2;
+export const MAX_EXPORT_SERVER_CONCURRENCY = 4;
 
 export const EXPORT_DEFAULTS = Object.freeze({
   // A4 less the margins below, in CSS pixels (96 per inch): 182 mm wide.
@@ -177,13 +178,21 @@ const STRIPPED_CACHE_HEADERS = new Set([
   'proxy-authorization',
 ]);
 
-/** Parse a positive-integer concurrency env var, falling back safely when unset or invalid. */
-export function parseMaxConcurrency(raw, fallback = DEFAULT_EXPORT_SERVER_CONCURRENCY, { log = console, tag = 'EXPORT' } = {}) {
+/** Parse a positive-integer concurrency env var, clamping to max and falling back safely when unset or invalid. */
+export function parseMaxConcurrency(raw, fallback = DEFAULT_EXPORT_SERVER_CONCURRENCY, {
+  log = console, tag = 'EXPORT', max = MAX_EXPORT_SERVER_CONCURRENCY,
+} = {}) {
   if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
   const text = String(raw).trim();
   if (/^[1-9]\d*$/.test(text)) {
     const parsed = Number.parseInt(text, 10);
-    if (Number.isSafeInteger(parsed) && parsed >= 1) return parsed;
+    if (Number.isSafeInteger(parsed) && parsed >= 1) {
+      if (parsed > max) {
+        log.warn(`[${tag}] clamping max concurrency from ${parsed} to ${max}`);
+        return max;
+      }
+      return parsed;
+    }
   }
   log.warn(`[${tag}] ignoring invalid max concurrency; using default=${fallback}`);
   return fallback;
@@ -191,14 +200,43 @@ export function parseMaxConcurrency(raw, fallback = DEFAULT_EXPORT_SERVER_CONCUR
 
 function createConcurrencyGate(limit) {
   let active = 0;
+  let resettingCount = 0;
+  const drainWaiters = new Set();
+  const notifyDrain = () => {
+    for (const check of [...drainWaiters]) check();
+  };
   return {
     tryAcquire() {
-      if (active >= limit) return false;
+      if (resettingCount > 0 || active >= limit) return false;
       active += 1;
       return true;
     },
     release() {
       if (active > 0) active -= 1;
+      notifyDrain();
+    },
+    async beginReset(waitMs) {
+      resettingCount += 1;
+      notifyDrain();
+      if (active <= resettingCount) return;
+      await new Promise((resolve) => {
+        let timer;
+        const done = () => {
+          if (active > resettingCount) return;
+          clearTimeout(timer);
+          drainWaiters.delete(done);
+          resolve();
+        };
+        timer = setTimeout(() => {
+          drainWaiters.delete(done);
+          resolve();
+        }, Math.max(0, waitMs));
+        drainWaiters.add(done);
+      });
+    },
+    endReset() {
+      if (resettingCount > 0) resettingCount -= 1;
+      notifyDrain();
     },
     get active() {
       return active;
@@ -240,7 +278,11 @@ export function cacheTtlForResponse({ url, resourceType, status, headers }, {
   if (status !== 200) return 0;
   if (headerValue(headers, 'set-cookie') !== undefined) return 0;
   const vary = headerValue(headers, 'vary');
-  if (typeof vary === 'string' && vary.split(',').some((token) => token.trim() === '*')) return 0;
+  if (typeof vary === 'string' && vary.trim() !== '') {
+    // Only Accept-Encoding is safe to ignore because cached bodies are stored decompressed.
+    const tokens = vary.split(',').map((token) => token.trim().toLowerCase()).filter(Boolean);
+    if (tokens.some((token) => token !== 'accept-encoding')) return 0;
+  }
 
   let parsed;
   try {
@@ -278,7 +320,7 @@ export function cacheTtlForResponse({ url, resourceType, status, headers }, {
   if (hasMustRevalidate && maxAgeMs === null) return 0;
   if (STATIC_ASSET_TYPES.has(resourceType)) {
     if (defaultTtlMs <= 0) return 0;
-    return maxAgeMs !== null ? Math.min(maxAgeMs, immutableTtlMs) : defaultTtlMs;
+    return maxAgeMs !== null ? Math.min(maxAgeMs, defaultTtlMs) : defaultTtlMs;
   }
   if (maxAgeMs !== null && defaultTtlMs > 0) {
     return Math.min(maxAgeMs, defaultTtlMs);
@@ -563,7 +605,12 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
           .then(() => true, () => false);
         if (!closed) {
           log.warn('[EXPORT] teardown stalled; resetting the browser');
-          await guardedBrowser.reset().catch(() => {});
+          try {
+            await slots.beginReset(o.teardownMs);
+            await guardedBrowser.reset().catch(() => {});
+          } finally {
+            slots.endReset();
+          }
         }
         // Only terminate this render's own in-flight worker so concurrent Word renders stay undisturbed.
         if (!succeeded && format === 'docx' && word) {

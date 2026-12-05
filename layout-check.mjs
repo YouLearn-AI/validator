@@ -27,6 +27,7 @@ import { errorCode } from './request-errors.mjs';
 import { AVOID, PREFER, pickControl, sanitizeTarget } from './video-renderer.mjs';
 
 export const DEFAULT_CHECK_SERVER_CONCURRENCY = 2;
+export const MAX_CHECK_SERVER_CONCURRENCY = 4;
 
 export const CHECK_DEFAULTS = Object.freeze({
   widths: Object.freeze([390, 1280]),
@@ -73,13 +74,21 @@ export const CHECK_DEFAULTS = Object.freeze({
   earlyExitSettled: true,
 });
 
-/** Parse a positive-integer concurrency env var for check-server, falling back safely when unset or invalid. */
-export function parseCheckMaxConcurrency(raw, fallback = DEFAULT_CHECK_SERVER_CONCURRENCY, { log = console } = {}) {
+/** Parse a positive-integer concurrency env var for check-server, clamping to max and falling back safely when invalid. */
+export function parseCheckMaxConcurrency(raw, fallback = DEFAULT_CHECK_SERVER_CONCURRENCY, {
+  log = console, max = MAX_CHECK_SERVER_CONCURRENCY,
+} = {}) {
   if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
   const text = String(raw).trim();
   if (/^[1-9]\d*$/.test(text)) {
     const parsed = Number.parseInt(text, 10);
-    if (Number.isSafeInteger(parsed) && parsed >= 1) return parsed;
+    if (Number.isSafeInteger(parsed) && parsed >= 1) {
+      if (parsed > max) {
+        log.warn(`[CHECK_LAYOUT] clamping max concurrency from ${parsed} to ${max}`);
+        return max;
+      }
+      return parsed;
+    }
   }
   log.warn(`[CHECK_LAYOUT] ignoring invalid max concurrency; using default=${fallback}`);
   return fallback;
@@ -87,14 +96,43 @@ export function parseCheckMaxConcurrency(raw, fallback = DEFAULT_CHECK_SERVER_CO
 
 function createConcurrencyGate(limit) {
   let active = 0;
+  let resettingCount = 0;
+  const drainWaiters = new Set();
+  const notifyDrain = () => {
+    for (const check of [...drainWaiters]) check();
+  };
   return {
     tryAcquire() {
-      if (active >= limit) return false;
+      if (resettingCount > 0 || active >= limit) return false;
       active += 1;
       return true;
     },
     release() {
       if (active > 0) active -= 1;
+      notifyDrain();
+    },
+    async beginReset(waitMs) {
+      resettingCount += 1;
+      notifyDrain();
+      if (active <= resettingCount) return;
+      await new Promise((resolve) => {
+        let timer;
+        const done = () => {
+          if (active > resettingCount) return;
+          clearTimeout(timer);
+          drainWaiters.delete(done);
+          resolve();
+        };
+        timer = setTimeout(() => {
+          drainWaiters.delete(done);
+          resolve();
+        }, Math.max(0, waitMs));
+        drainWaiters.add(done);
+      });
+    },
+    endReset() {
+      if (resettingCount > 0) resettingCount -= 1;
+      notifyDrain();
     },
   };
 }
@@ -264,8 +302,41 @@ function drawBoxes({ boxes, left, top }) {
 const HOOK = () => {
   if (window.__lc || window === window.top) return;
   const LC = (window.__lc = {
-    texts: [], seq: 0, ops: 0, domMut: 0, observerActive: false, ids: new WeakMap(), n: 0, tainted: false,
+    texts: [], seq: 0, ops: 0, domMut: 0, observerActive: false,
+    pendingTimers: new Set(), pendingIntervals: new Set(), untrackedTimer: false,
+    ids: new WeakMap(), n: 0, tainted: false,
   });
+  const origSetTimeout = window.setTimeout;
+  const origClearTimeout = window.clearTimeout;
+  const origSetInterval = window.setInterval;
+  const origClearInterval = window.clearInterval;
+  window.setTimeout = function (fn, delay, ...args) {
+    if (typeof fn !== "function") {
+      LC.untrackedTimer = true;
+      return origSetTimeout.call(window, fn, delay, ...args);
+    }
+    let id;
+    const wrapped = function (...cbArgs) {
+      LC.pendingTimers.delete(id);
+      return fn.apply(this, cbArgs);
+    };
+    id = origSetTimeout.call(window, wrapped, delay, ...args);
+    LC.pendingTimers.add(id);
+    return id;
+  };
+  window.clearTimeout = function (id) {
+    LC.pendingTimers.delete(Number(id));
+    return origClearTimeout.call(window, id);
+  };
+  window.setInterval = function (fn, delay, ...args) {
+    const id = origSetInterval.call(window, fn, delay, ...args);
+    LC.pendingIntervals.add(id);
+    return id;
+  };
+  window.clearInterval = function (id) {
+    LC.pendingIntervals.delete(Number(id));
+    return origClearInterval.call(window, id);
+  };
   const MO = typeof MutationObserver === "function" ? MutationObserver : null;
   const startObserver = () => {
     if (LC.observerActive || !MO || !document.documentElement) return;
@@ -539,6 +610,9 @@ function measure() {
       : -1;
   } catch {}
   const fontsLoaded = Boolean(document.fonts && document.fonts.status === "loaded");
+  const pendingTimers = LC
+    ? (LC.untrackedTimer ? 1 : LC.pendingTimers.size + LC.pendingIntervals.size)
+    : -1;
   return {
     W,
     H,
@@ -550,6 +624,7 @@ function measure() {
     canvasOps: LC ? LC.ops : -1,
     observerActive: !!(LC && LC.observerActive),
     runningAnims,
+    pendingTimers,
     fontsLoaded,
     findings: out,
   };
@@ -610,6 +685,7 @@ export function sanitizeSample(raw) {
       domMutations: nonNegInt(sample.domMut),
       canvasOps: nonNegInt(sample.canvasOps),
       runningAnimations: nonNegInt(sample.runningAnims),
+      pendingTimers: nonNegInt(sample.pendingTimers),
       fontsLoaded: sample.fontsLoaded === true,
     },
   };
@@ -633,6 +709,7 @@ export function isSampleSettled(prev, curr) {
   if (a.domMutations === null || b.domMutations === null || a.domMutations !== b.domMutations) return false;
   if (a.canvasOps === null || b.canvasOps === null || a.canvasOps !== b.canvasOps) return false;
   if (a.runningAnimations !== 0 || b.runningAnimations !== 0) return false;
+  if (a.pendingTimers !== 0 || b.pendingTimers !== 0) return false;
   if (curr.viewportWidth <= 0 || prev.viewportWidth !== curr.viewportWidth || prev.pageWidth !== curr.pageWidth) {
     return false;
   }
@@ -985,7 +1062,12 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
           .then(() => true, () => false);
         if (!closed || !ended) {
           log.warn(`[CHECK_LAYOUT] teardown stalled (closed=${closed} ended=${ended}); resetting the browser`);
-          await guardedBrowser.reset().catch(() => {});
+          try {
+            await slots.beginReset(o.teardownMs);
+            await guardedBrowser.reset().catch(() => {});
+          } finally {
+            slots.endReset();
+          }
         }
       } finally {
         slots.release();
