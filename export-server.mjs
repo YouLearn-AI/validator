@@ -14,7 +14,10 @@ import { GuardedBrowser } from './guarded-browser.mjs';
 import { listenWhenReady } from './check-app.mjs';
 import { createExportApp } from './export-app.mjs';
 import { WordConverter } from './export-docx.mjs';
-import { createExportRenderer, ExportFailed, exportGuardOptions, printOrigin } from './export-renderer.mjs';
+import {
+  createExportRenderer, DEFAULT_EXPORT_SERVER_CONCURRENCY, ExportFailed, exportGuardOptions, parseMaxConcurrency,
+  printOrigin,
+} from './export-renderer.mjs';
 import { configureNodeInternalTls } from './tls-policy.mjs';
 
 // Playwright's route.fetch() in export-renderer.mjs only fetches EXPORT_PRINT_URL's
@@ -48,11 +51,18 @@ const browser = new GuardedBrowser({
     setTimeout(() => process.exit(1), 2000);
   },
 });
-const word = new WordConverter();
+const maxConcurrency = parseMaxConcurrency(
+  process.env.EXPORT_MAX_CONCURRENCY,
+  DEFAULT_EXPORT_SERVER_CONCURRENCY,
+  { tag: 'EXPORT' },
+);
+const word = new WordConverter({ maxIdleWorkers: maxConcurrency });
 const app = createExportApp({
-  render: origin?.reachable ? createExportRenderer(browser, { printUrl, word }) : async () => {
-    throw new ExportFailed('config', 'unconfigured');
-  },
+  render: origin?.reachable
+    ? createExportRenderer(browser, { printUrl, word, options: { maxConcurrency } })
+    : async () => {
+      throw new ExportFailed('config', 'unconfigured');
+    },
 });
 
 let closing = false;
