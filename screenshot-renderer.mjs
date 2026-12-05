@@ -87,6 +87,9 @@ const defaultBrowser = new GuardedBrowser();
  * @param {{ checkOptions?: object, maxConcurrency?: number, paintSettleTimeoutMs?: number }} [options]
  */
 export function createScreenshotRenderer(guardedBrowser, { checkOptions = {}, maxConcurrency, paintSettleTimeoutMs = PAINT_SETTLE_TIMEOUT_MS } = {}) {
+  if (!Number.isFinite(paintSettleTimeoutMs) || paintSettleTimeoutMs < 0) {
+    throw new Error('paintSettleTimeoutMs must be a non-negative finite number');
+  }
   const semaphore = createSemaphore(resolveMaxConcurrency(maxConcurrency));
 
   /**

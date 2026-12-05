@@ -98,10 +98,13 @@ describe('screenshot renderer concurrency and paint readiness', () => {
     assert.equal(browser.active, 0);
   });
 
-  test('rejects invalid maxConcurrency values', () => {
+  test('rejects invalid maxConcurrency and paintSettleTimeoutMs values', () => {
     const browser = fakeBrowser();
     for (const bad of [0, -1, 1.5, '2', null, NaN]) {
       assert.throws(() => createScreenshotRenderer(browser, { maxConcurrency: bad }), /positive integer/);
+    }
+    for (const bad of [-1, NaN, Infinity, -Infinity, '500', null]) {
+      assert.throws(() => createScreenshotRenderer(browser, { paintSettleTimeoutMs: bad }), /non-negative finite number/);
     }
   });
 
