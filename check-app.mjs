@@ -9,7 +9,7 @@ import { renderAuth } from './render-auth.mjs';
 import { errorCode, jsonErrorHandler } from './request-errors.mjs';
 
 // A generated page is tens of KB; the largest is far under this.
-export const CHECK_BODY_LIMIT = '1mb';
+const CHECK_BODY_LIMIT = '1mb';
 
 /**
  * @param {{ checkLayout: Function, key?: string, log?: Console }} options

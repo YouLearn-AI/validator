@@ -37,7 +37,7 @@ export const PAGE_BREAK_BOOKMARK = 'export_page_break_';
 
 // The two paragraph styles wordSource gives a block the page keeps whole (CSS break-inside: avoid: a timeline's
 // step, a card, a callout), in turn, so keepTogether sees where one block ends and the next begins.
-export const KEPT_STYLES = Object.freeze(['Kept Together', 'Kept Together Next']);
+const KEPT_STYLES = Object.freeze(['Kept Together', 'Kept Together Next']);
 
 export const WORD_LIMITS = Object.freeze({
   // wordSource runs in the page and can't import: the bookmark it names each new page's part with.

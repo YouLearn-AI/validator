@@ -73,7 +73,7 @@ export class UrlRefused extends Error {
   }
 }
 
-export class DnsUnavailable extends Error {
+class DnsUnavailable extends Error {
   constructor(host, cause) {
     super(`Lookup of ${host} failed for now`);
     this.name = 'DnsUnavailable';
