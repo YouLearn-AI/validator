@@ -361,7 +361,7 @@ const HOOK = () => {
         // replace an earlier draw of the same text at the same spot (static labels redrawn each frame)
         LC.texts = LC.texts.filter((t) => !(t.canvas === id && t.full === s && Math.abs(t.box[0] - bx[0]) < 0.5 && Math.abs(t.box[1] - bx[1]) < 0.5));
         const after = read(this, bx);
-        LC.texts.push({ seq: ++LC.seq, canvas: id, full: s, text: s.slice(0, 60), font: this.font, box: bx, under, after, ctx: this });
+        LC.texts.push({ seq: ++LC.seq, canvas: id, full: s, text: s.slice(0, 60), box: bx, under, after, ctx: this });
         if (LC.texts.length > 400) LC.texts.splice(0, LC.texts.length - 400);
       }
       return out;
@@ -447,7 +447,7 @@ function measure() {
     if (t.after) { try { const now = t.ctx.getImageData(t.after.x0, t.after.y0, t.after.w, t.after.h); cov = changed(t.after.img, now); } catch {} }
     const cutBy = [];
     if (t.box[0] < -1 || t.box[2] > cv.width + 1 || t.box[1] < -1 || t.box[3] > cv.height + 1) cutBy.push("the canvas edge");
-    labels.push({ kind: "canvas", text: short(t.text), el: cv, cvbox: true, box: b, under: t.under, covered: cov, cutBy, seq: t.seq });
+    labels.push({ kind: "canvas", text: short(t.text), el: cv, box: b, under: t.under, covered: cov, cutBy, seq: t.seq });
   }
   // the part of each label that can be seen: its box inside its clip rect and the screen's width (null: none)
   for (const L of labels) {
@@ -472,7 +472,7 @@ function measure() {
     const vis = { l: Math.max(c.l, 0), r: Math.min(c.r, W), t: c.t, b: c.b };
     const outX = Math.max(0, vis.l - l) + Math.max(0, r - vis.r), outY = Math.max(0, c.t - t) + Math.max(0, b - c.b);
     if (b < c.t || t > c.b || r < vis.l || l > vis.r) continue; // fully hidden (scrolled away in a clipped box): not a visible defect
-    if (outX > 2 || outY > 3) out.push({ type: "cut", where: (r > W || l < 0) && !(c.r < W && c.l > 0) ? "the screen edge" : (c.by || "a clipping box"), text: L.text, kind: L.kind, box: L.box, by_px: Math.round(Math.max(outX, outY)) });
+    if (outX > 2 || outY > 3) out.push({ type: "cut", where: (r > W || l < 0) && !(c.r < W && c.l > 0) ? "the screen edge" : (c.by || "a clipping box"), text: L.text, kind: L.kind, box: L.box });
   }
   // overlaps between texts from different elements / draw calls
   const area = (b) => Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
@@ -487,12 +487,12 @@ function measure() {
     const ix = Math.min(av[2], bv[2]) - Math.max(av[0], bv[0]), iy = Math.min(av[3], bv[3]) - Math.max(av[1], bv[1]);
     if (ix <= 1 || iy <= 2) continue;
     const frac = (ix * iy) / Math.max(1, Math.min(area(av), area(bv)));
-    if (frac > 0.15) out.push({ type: "overlap", text: `${a.text} | ${b.text}`, kind: `${a.kind}+${b.kind}`, box: [Math.min(av[0], bv[0]), Math.min(av[1], bv[1]), Math.max(av[2], bv[2]), Math.max(av[3], bv[3])], frac: +frac.toFixed(2) });
+    if (frac > 0.15) out.push({ type: "overlap", text: `${a.text} | ${b.text}`, kind: `${a.kind}+${b.kind}`, box: [Math.min(av[0], bv[0]), Math.min(av[1], bv[1]), Math.max(av[2], bv[2]), Math.max(av[3], bv[3])] });
   }
   // canvas text crossed by drawing under it, or covered by drawing after it
   for (const L of labels.filter((x) => x.kind === "canvas" && x.vis)) {
-    if (L.covered > 0.25) out.push({ type: "covered", text: L.text, kind: "canvas", box: L.box, frac: +L.covered.toFixed(2), note: "painted over after the text was drawn" });
-    else if (L.under != null && L.under > 0.06) out.push({ type: "crossed", text: L.text, kind: "canvas", box: L.box, frac: +L.under.toFixed(2), note: "drawn over lines or shape edges" });
+    if (L.covered > 0.25) out.push({ type: "covered", text: L.text, kind: "canvas", box: L.box, note: "painted over after the text was drawn" });
+    else if (L.under != null && L.under > 0.06) out.push({ type: "crossed", text: L.text, kind: "canvas", box: L.box, note: "drawn over lines or shape edges" });
   }
   // HTML text over a canvas: edge density of the canvas pixels under it
   for (const L of labels.filter((x) => x.kind === "html" && x.vis)) {
@@ -511,7 +511,7 @@ function measure() {
         for (let i = 0; i < w * h; i++) { const a = d[i * 4 + 3] / 255; Lm[i] = a * (0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]) + (1 - a) * 255; }
         let e = 0; for (let y = 0; y < h - 1; y++) for (let x = 0; x < w - 1; x++) { const i = y * w + x; if (Math.abs(Lm[i + 1] - Lm[i]) + Math.abs(Lm[i + w] - Lm[i]) > 60) e++; }
         const f = e / ((w - 1) * (h - 1));
-        if (f > 0.06) out.push({ type: "crossed", text: L.text, kind: "html-over-canvas", box: L.box, frac: +f.toFixed(2), note: "sits on lines or shape edges of the canvas drawing" });
+        if (f > 0.06) out.push({ type: "crossed", text: L.text, kind: "html-over-canvas", box: L.box, note: "sits on lines or shape edges of the canvas drawing" });
       } catch {}
     }
   }
@@ -564,9 +564,6 @@ function measure() {
     W,
     H,
     scrollW: sw,
-    labels: labels.length,
-    canvasTexts: labels.filter((x) => x.kind === "canvas").length,
-    tainted: !!(LC && LC.tainted),
     domMut: LC ? LC.domMut : -1,
     canvasOps: LC ? LC.ops : -1,
     observerActive: !!(LC && LC.observerActive),
