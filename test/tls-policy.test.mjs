@@ -171,13 +171,17 @@ function httpsGetViaConnectProxy(proxyPort, { host, port, path: reqPath = '/', c
 }
 
 describe('runtime OpenSSL 3.5 PQ TLS verification', () => {
-  test('default ClientHello places X25519MLKEM768 first and includes its key_share', async () => {
+  test('default ClientHello places X25519MLKEM768 first in supported_groups and key_share', async () => {
     const report = await verifyRuntimePqTls();
     assert.equal(report.defaultClientHello.groups[0], NAMED_GROUP_X25519MLKEM768);
-    assert.ok(report.defaultClientHello.keyShares.includes(NAMED_GROUP_X25519MLKEM768));
+    assert.equal(report.defaultClientHello.keyShares[0], NAMED_GROUP_X25519MLKEM768);
     assert.deepEqual(report.strictClientHello.versions, [TLS_VERSION_1_3]);
     assert.deepEqual(report.strictClientHello.groups, [NAMED_GROUP_X25519MLKEM768]);
     assert.deepEqual(report.strictClientHello.keyShares, [NAMED_GROUP_X25519MLKEM768]);
+
+    // Caller connection-routing fields cannot redirect captureClientHello off loopback.
+    const routed = await captureClientHello({ host: '198.51.100.1', port: 1, minVersion: TLS_MIN_VERSION });
+    assert.deepEqual(routed.versions, [TLS_VERSION_1_3]);
   });
 
   test('compatible internalTlsOptions enforces TLS 1.3 and prefers X25519MLKEM768 first', async () => {
@@ -373,8 +377,15 @@ describe('internal HTTPS client and egress-guard strictTls enforcement', () => {
     });
   }
 
-  test('createInternalHttpsAgent enforces TLS 1.3 + X25519MLKEM768 when strictPq is true', async () => {
+  test('createInternalHttpsAgent enforces TLS 1.3 + X25519MLKEM768 and ignores caller downgrade options', async () => {
     const strictAgent = createInternalHttpsAgent({ strictPq: true, keepAlive: false });
+    const downgradedCallerAgent = createInternalHttpsAgent({
+      strictPq: true,
+      keepAlive: false,
+      minVersion: 'TLSv1.2',
+      ecdhCurve: 'X25519',
+      secureContext: tls.createSecureContext({ minVersion: 'TLSv1.2', ecdhCurve: 'X25519' }),
+    });
     const compatAgent = createInternalHttpsAgent({ strictPq: false, keepAlive: false });
     try {
       const ok = await directGet(pqPort, strictAgent);
@@ -385,6 +396,11 @@ describe('internal HTTPS client and egress-guard strictTls enforcement', () => {
       await assert.rejects(directGet(classicalPort, strictAgent));
       await assert.rejects(directGet(tls12Port, strictAgent));
 
+      const okIgnoringDowngrade = await directGet(pqPort, downgradedCallerAgent);
+      assert.equal(okIgnoringDowngrade.status, 200);
+      await assert.rejects(directGet(classicalPort, downgradedCallerAgent));
+      await assert.rejects(directGet(tls12Port, downgradedCallerAgent));
+
       const compatPq = await directGet(pqPort, compatAgent);
       assert.equal(compatPq.status, 200);
       const compatClassical = await directGet(classicalPort, compatAgent);
@@ -392,6 +408,7 @@ describe('internal HTTPS client and egress-guard strictTls enforcement', () => {
       await assert.rejects(directGet(tls12Port, compatAgent));
     } finally {
       strictAgent.destroy();
+      downgradedCallerAgent.destroy();
       compatAgent.destroy();
     }
   });
@@ -402,13 +419,15 @@ describe('internal HTTPS client and egress-guard strictTls enforcement', () => {
     let externalTargetPort = tls12Port;
 
     const lookup = async (host) => {
-      if (host === 'internal.test' || host === 'external.test') {
+      const normalized = host.toLowerCase().replace(/\.+$/, '');
+      if (normalized === 'internal.test' || normalized === 'external.test') {
         return [{ address: FAKE_PUBLIC, family: 4 }];
       }
       throw Object.assign(new Error('not found'), { code: 'ENOTFOUND' });
     };
     const connect = (options) => {
-      const targetPort = options.host === 'internal.test' ? internalTargetPort : externalTargetPort;
+      const normalized = options.host.toLowerCase().replace(/\.+$/, '');
+      const targetPort = normalized === 'internal.test' ? internalTargetPort : externalTargetPort;
       const socket = net.connect({ host: '127.0.0.1', port: targetPort });
       Object.defineProperty(socket, 'remoteAddress', { get: () => FAKE_PUBLIC });
       return socket;
@@ -447,6 +466,20 @@ describe('internal HTTPS client and egress-guard strictTls enforcement', () => {
       }));
       assert.equal(proxy.refusals(), beforeKex + 1);
       assert.ok(lines.some((l) => l === '[EGRESS_REFUSED] reason=tls_kex host=-'), lines.join('\n'));
+
+      // 2b. Trailing-dot FQDN spelling of the internal host cannot bypass strictTls.
+      const beforeDotKex = proxy.refusals();
+      await assert.rejects(httpsGetViaConnectProxy(proxy.port, {
+        host: 'internal.test.',
+        port: 443,
+        ca: creds.cert,
+        tlsOptions: {
+          servername: 'internal.test',
+          minVersion: 'TLSv1.3',
+          ecdhCurve: 'X25519MLKEM768:X25519',
+        },
+      }));
+      assert.equal(proxy.refusals(), beforeDotKex + 1);
 
       // 3. Internal host downgraded to TLS 1.2 is refused by the guard even when client allows TLS 1.2.
       const beforeVer = proxy.refusals();

@@ -204,6 +204,12 @@ function originKey(host, port) {
   return `${String(host).toLowerCase().replace(/^\[|\]$/g, '')}:${Number(port)}`;
 }
 
+// Trailing DNS dots name the same host (RFC 1034); strip them so FQDN form
+// (`internal.test.`) cannot bypass a strict-TLS origin rule.
+function strictOriginKey(host, port) {
+  return `${String(host).toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')}:${Number(port)}`;
+}
+
 // Connect to one of the checked addresses (Node tries each in turn, both
 // families, as Chromium would), then check the address the socket reached
 // before any byte is sent. A trusted origin (trustedOriginKeys) is connected
@@ -384,9 +390,9 @@ export async function startEgressProxy({
   requirePq = true,
 } = {}) {
   const deps = { lookup, connect, log, logHosts, trusted: trustedOriginKeys(trusted) };
-  const strictTlsKeys = trustedOriginKeys(strictTls);
+  const strictTlsKeys = new Set([...strictTls].map(({ host, port }) => strictOriginKey(host, port)));
   const isTrusted = (host, port) => deps.trusted.has(originKey(host, port));
-  const isStrictTls = (host, port) => strictTlsKeys.has(originKey(host, port));
+  const isStrictTls = (host, port) => strictTlsKeys.has(strictOriginKey(host, port));
   let refusals = 0;
   const counted = (error) => {
     if (error instanceof UrlRefused) refusals += 1;

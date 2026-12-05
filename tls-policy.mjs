@@ -57,11 +57,22 @@ export function internalTlsOptions({ strictPq = true } = {}) {
   };
 }
 
-/** An https.Agent configured with internalTlsOptions. */
+/** An https.Agent configured with internalTlsOptions; caller options cannot downgrade policy fields. */
 export function createInternalHttpsAgent({ strictPq = true, ...agentOptions } = {}) {
+  const {
+    minVersion: _minVersion,
+    maxVersion: _maxVersion,
+    ecdhCurve: _ecdhCurve,
+    secureContext: _secureContext,
+    secureProtocol: _secureProtocol,
+    secureOptions: _secureOptions,
+    ...safeAgentOptions
+  } = agentOptions;
+  const policy = internalTlsOptions({ strictPq });
+  tls.createSecureContext(policy);
   return new https.Agent({
-    ...internalTlsOptions({ strictPq }),
-    ...agentOptions,
+    ...safeAgentOptions,
+    ...policy,
   });
 }
 
@@ -328,12 +339,21 @@ export async function captureClientHello(connectOptions = {}) {
 
   try {
     const { port } = server.address();
+    const {
+      host: _host,
+      port: _port,
+      path: _path,
+      socket: _socket,
+      lookup: _lookup,
+      fd: _fd,
+      ...tlsOptions
+    } = connectOptions;
     await new Promise((resolve) => {
       const client = tls.connect({
+        servername: 'pqc-probe.invalid',
+        ...tlsOptions,
         host: '127.0.0.1',
         port,
-        servername: 'pqc-probe.invalid',
-        ...connectOptions,
       });
       client.on('error', () => resolve());
       client.on('close', () => resolve());
@@ -367,8 +387,10 @@ export async function verifyRuntimePqTls({ requireMinTls13Default = false } = {}
       `Expected X25519MLKEM768 (0x11ec) first in default supported_groups, got 0x${(defaultClientHello.groups[0] ?? 0).toString(16)}`,
     );
   }
-  if (!defaultClientHello.keyShares.includes(NAMED_GROUP_X25519MLKEM768)) {
-    throw new Error('Expected default ClientHello key_share to include X25519MLKEM768 (0x11ec)');
+  if (defaultClientHello.keyShares[0] !== NAMED_GROUP_X25519MLKEM768) {
+    throw new Error(
+      `Expected X25519MLKEM768 (0x11ec) first in default ClientHello key_share, got 0x${(defaultClientHello.keyShares[0] ?? 0).toString(16)}`,
+    );
   }
   if (
     requireMinTls13Default
