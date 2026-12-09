@@ -3,7 +3,7 @@
 # own ffmpeg writes only VP9 WebM, which iMessage refuses).
 # The same image runs the interactive layout checker (ops I-610) as a service of its own, with its own entry
 # point: Cloud Run `--command node --args check-server.mjs`.
-FROM node:24.22.1-slim
+FROM node:24.24.0-slim
 
 WORKDIR /app
 
