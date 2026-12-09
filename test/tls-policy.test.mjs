@@ -720,10 +720,10 @@ describe('exportGuardOptions and Dockerfile PQ TLS configuration', () => {
     });
   });
 
-  test('Dockerfile and Dockerfile.video pin node:24.22.1-slim, set TLS 1.3 minimum, and verify OpenSSL PQ KEX', () => {
+  test('Dockerfile and Dockerfile.video pin node:24.24.0-slim, set TLS 1.3 minimum, and verify OpenSSL PQ KEX', () => {
     for (const file of ['Dockerfile', 'Dockerfile.video']) {
       const content = fs.readFileSync(path.join(ROOT, file), 'utf8');
-      assert.match(content, /^FROM node:24\.22\.1-slim$/m, `${file} base image`);
+      assert.match(content, /^FROM node:24\.24\.0-slim$/m, `${file} base image`);
       assert.match(content, /^ENV NODE_OPTIONS=--tls-min-v1\.3$/m, `${file} NODE_OPTIONS`);
       assert.match(content, /verifyRuntimePqTls\(\{\s*requireMinTls13Default:\s*true\s*\}\)/, `${file} PQ TLS check`);
     }

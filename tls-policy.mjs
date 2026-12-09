@@ -1,6 +1,6 @@
 // Post-quantum TLS 1.3 policy for internal outbound paths.
 //
-// Node.js 24.22.1 bundles OpenSSL 3.5, which puts X25519MLKEM768 (0x11ec) first
+// Node.js 24.24.0 bundles OpenSSL 3.5 (3.5.10), which puts X25519MLKEM768 (0x11ec) first
 // in default ClientHello supported_groups and key_share, while still allowing
 // TLS 1.2 unless restricted. This module:
 //   - configures internal Node HTTPS clients (such as export-server.mjs's
