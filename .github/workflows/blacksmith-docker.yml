@@ -54,9 +54,6 @@ jobs:
         if: steps.gcp_auth.outcome == 'success'
         run: gcloud auth configure-docker gcr.io,us-east1-docker.pkg.dev --quiet
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
       - name: Set up Blacksmith Docker Builder
         uses: useblacksmith/setup-docker-builder@v2
         with:
