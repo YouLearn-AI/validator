@@ -1,0 +1,73 @@
+name: Blacksmith Docker builds
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: blacksmith-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-images:
+    name: Build ${{ matrix.name }}
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: validator
+            dockerfile: Dockerfile
+            cache_key: validator-dockerfile
+            image: gcr.io/youlearn-ai-main/github.com/youlearn-ai/validator
+          - name: interactive-renderer
+            dockerfile: Dockerfile.video
+            cache_key: validator-dockerfile-video
+            image: gcr.io/youlearn-ai-main/github.com/youlearn-ai/interactive-renderer
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP (main push when OIDC configured)
+        id: gcp_auth
+        if: github.event_name == 'push' && vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' && vars.GCP_DOCKER_BUILDER_SA != ''
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DOCKER_BUILDER_SA }}
+
+      - name: Configure Docker for GCP registries
+        if: steps.gcp_auth.outcome == 'success'
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Docker auth
+        if: steps.gcp_auth.outcome == 'success'
+        run: gcloud auth configure-docker gcr.io,us-east1-docker.pkg.dev --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Set up Blacksmith Docker Builder
+        uses: useblacksmith/setup-docker-builder@v2
+        with:
+          cache-key: ${{ matrix.cache_key }}
+
+      - name: Build (and push on main when OIDC active)
+        uses: useblacksmith/build-push-action@v2
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: ${{ steps.gcp_auth.outcome == 'success' }}
+          tags: |
+            ${{ matrix.image }}:${{ github.sha }}
+            ${{ matrix.image }}:latest
