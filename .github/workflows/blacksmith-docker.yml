@@ -1,0 +1,107 @@
+name: Blacksmith Docker builds
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blacksmith-docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-pr:
+    name: Build ${{ matrix.name }} (PR)
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: validator
+            dockerfile: Dockerfile
+            cache_key: validator-dockerfile-pr
+            image: gcr.io/youlearn-ai-main/github.com/youlearn-ai/validator
+          - name: interactive-renderer
+            dockerfile: Dockerfile.video
+            cache_key: validator-dockerfile-video-pr
+            image: gcr.io/youlearn-ai-main/github.com/youlearn-ai/interactive-renderer
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Blacksmith Docker Builder
+        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2
+        with:
+          cache-key: ${{ matrix.cache_key }}
+
+      - name: Build image (no push)
+        uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: false
+          tags: ${{ matrix.image }}:pr-${{ github.sha }}
+
+  build-main:
+    name: Build ${{ matrix.name }} (main)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: validator
+            dockerfile: Dockerfile
+            cache_key: validator-dockerfile-main
+            image: gcr.io/youlearn-ai-main/github.com/youlearn-ai/validator
+          - name: interactive-renderer
+            dockerfile: Dockerfile.video
+            cache_key: validator-dockerfile-video-main
+            image: gcr.io/youlearn-ai-main/github.com/youlearn-ai/interactive-renderer
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Authenticate to GCP (when OIDC configured)
+        id: gcp_auth
+        if: vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' && vars.GCP_DOCKER_BUILDER_SA != ''
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DOCKER_BUILDER_SA }}
+
+      - name: Set up gcloud
+        if: steps.gcp_auth.outcome == 'success'
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+
+      - name: Configure Docker for GCP registries
+        if: steps.gcp_auth.outcome == 'success'
+        run: gcloud auth configure-docker gcr.io,us-east1-docker.pkg.dev --quiet
+
+      - name: Set up Blacksmith Docker Builder
+        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2
+        with:
+          cache-key: ${{ matrix.cache_key }}
+
+      - name: Build (and push pilot tag when OIDC active)
+        uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: ${{ steps.gcp_auth.outcome == 'success' }}
+          tags: ${{ matrix.image }}:blacksmith-${{ github.sha }}
