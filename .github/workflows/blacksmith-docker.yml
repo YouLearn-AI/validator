@@ -55,7 +55,7 @@ jobs:
 
   build-main:
     name: Build ${{ matrix.name }} (main)
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 20
     permissions:
@@ -98,10 +98,10 @@ jobs:
         with:
           cache-key: ${{ matrix.cache_key }}
 
-      - name: Build (and push pilot tag when OIDC active)
+      - name: Build and push image (when OIDC active)
         uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2
         with:
           context: .
           file: ${{ matrix.dockerfile }}
           push: ${{ steps.gcp_auth.outcome == 'success' }}
-          tags: ${{ matrix.image }}:blacksmith-${{ github.sha }}
+          tags: ${{ matrix.image }}:${{ github.sha }}
