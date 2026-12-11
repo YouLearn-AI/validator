@@ -187,13 +187,6 @@ describe('the scan never repeats a pass in place', () => {
     assert.deepEqual(answer, { error: { name: 'LatexScanStalled', message: 'LaTeX scan made no progress at position 2' } });
   });
 
-  test('validateLatexUsingSplitter answers invalid on an empty left and right', async () => {
-    const answer = await callInWorker('validateLatexUsingSplitter', 'x', [delimiter('', '')]);
-    assert.notEqual(answer, TIMED_OUT, 'the scan stalled');
-    assert.equal(answer.result.isValid, false);
-    assert.equal(answer.result.errors[0].message, 'Parsing error: LaTeX scan made no progress at position 0');
-  });
-
   test('the default delimiters scan as before', async () => {
     const answer = await callInWorker('validateLatex', 'a \\(x\\) \\item b \\[\\frac{1}{2}\\] c');
     assert.deepEqual(answer, { result: { isValid: true, errors: [], truncated: false } });

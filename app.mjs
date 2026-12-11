@@ -47,7 +47,7 @@ export function createApp({
 
   // Validate Mermaid diagram syntax
   app.post('/validate/mermaid', async (req, res) => {
-    const diagram = typeof req.body === 'string' ? req.body : req.body?.diagram;
+    const diagram = req.body?.diagram;
 
     if (typeof diagram !== 'string' || diagram.trim().length === 0) {
       return res.status(400).json({ valid: false, error: 'Body must include a non-empty "diagram" string' });
@@ -60,7 +60,7 @@ export function createApp({
 
   // Validate LaTeX syntax
   app.post('/validate/latex', (req, res) => {
-    const text = typeof req.body === 'string' ? req.body : req.body?.text;
+    const text = req.body?.text;
 
     if (typeof text !== 'string' || text.trim().length === 0) {
       return res.status(400).json({ valid: false, error: 'Body must include a non-empty "text" string' });
