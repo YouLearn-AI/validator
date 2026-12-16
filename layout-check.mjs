@@ -588,7 +588,9 @@ function swallowedTags(html) {
   const roots = [document];
   try {
     const template = document.createElement('template');
-    template.innerHTML = html + `"' data-check-eof="">`;
+    // Keep character references literal so escaped examples cannot resemble tag
+    // boundaries, even when the actual swallowed text contains other entities.
+    template.innerHTML = html.replaceAll('&', '&amp;') + `"' data-check-eof="">`;
     roots.push(template.content);
   } catch { /* The live DOM still works if the page restricts HTML assignment. */ }
   for (const root of roots) {
@@ -606,9 +608,7 @@ function swallowedTags(html) {
         const strayName = names.some((n) => /["'<]/.test(n));
         // Two adjacent missing quotes can leave only a bare name after a tag
         // ending in an unfinished assignment, e.g. <section class="a><div id="b>.
-        const assignment = /<[a-z][^<>]*\s[\w:-]+=\s*$/i.test(value.slice(end + 1))
-          // Decoded &gt;&lt; in a tooltip plus a boolean attribute is not a broken tag.
-          && html.includes(value)
+        const assignment = root !== document && /<[a-z][^<>]*\s[\w:-]+=\s*$/i.test(value.slice(end + 1))
           && names.some((n) => n !== name && (!el.getAttribute(n) || /["']$/.test(el.getAttribute(n))));
         if (!strayName && !assignment && !unfinished) continue;
         const tag = el.localName;
@@ -668,10 +668,13 @@ function markupError(raw, html, empty) {
 // boxes, disabled groups and hidden placeholders. A dependency can replace the next menu.
 function probeMenus() {
   const changed = new Set();
+  const tried = new Set();
   let empty = false;
   for (let attempt = 0; attempt < 2; attempt++) {
-    for (const menu of document.querySelectorAll('select')) {
-      if (changed.has(menu) || !menu.isConnected || menu.multiple || menu.size > 1 || menu.matches(':disabled')
+    for (const [index, menu] of document.querySelectorAll('select').entries()) {
+      // A redraw can replace the control itself. Prefer a stable id, then its position.
+      const key = menu.id || index;
+      if (changed.has(menu) || tried.has(key) || !menu.isConnected || menu.multiple || menu.size > 1 || menu.matches(':disabled')
         || menu.closest('[inert], [aria-disabled="true"], [aria-busy="true"], [aria-hidden="true"]')
         || !menu.checkVisibility({ opacityProperty: true, visibilityProperty: true })
         || !menu.getClientRects().length) continue;
@@ -680,6 +683,7 @@ function probeMenus() {
         && !item.matches(':disabled') && !item.closest('[hidden]'));
       if (!option) continue;
       changed.add(menu);
+      tried.add(key);
       menu.selectedIndex = option.index;
       menu.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
       menu.dispatchEvent(new Event('change', { bubbles: true }));
