@@ -579,28 +579,40 @@ function measure() {
 
 // Chromium can recover a missing quote without a script error. A swallowed tag can
 // leave a quote in an attribute name, or a new "name=value" pair if it ate an assignment.
-function swallowedTags() {
+function swallowedTags(html) {
   const found = [];
   const hasMenus = !!document.querySelector('select');
-  for (const el of document.querySelectorAll('*')) {
-    const names = el.getAttributeNames();
-    if (names.length < 2) continue;
-    for (const name of names) {
-      const value = el.getAttribute(name) || '';
-      const end = value.indexOf('>');
-      if (end < 0 || !/<\/?[a-z]/i.test(value.slice(end + 1))) continue;
-      const strayName = names.some((n) => /["'<]/.test(n));
-      // Two adjacent missing quotes can leave only a bare name after a tag
-      // ending in an unfinished assignment, e.g. <section class="a><div id="b>.
-      const assignment = /<[a-z][^<>]*\s[\w:-]+=\s*$/i.test(value.slice(end + 1))
-        && names.some((n) => n !== name && (!el.getAttribute(n) || /["']$/.test(el.getAttribute(n))));
-      if (!strayName && !assignment) continue;
-      const tag = el.localName;
-      if (!found.some((f) => f.tag === tag && f.name === name)) {
-        found.push({ tag, name, prefix: end <= 32 ? value.slice(0, end) : null });
-        if (found.length === 3) return { found, hasMenus };
+  // An opening tag with a quote still open at EOF never reaches the live DOM.
+  // Close either quote in a detached template only. Its scripts never run and the
+  // marker becomes an attribute only when the parser was still inside a tag.
+  const roots = [document];
+  try {
+    const template = document.createElement('template');
+    template.innerHTML = html + `"' data-check-eof="">`;
+    roots.push(template.content);
+  } catch { /* The live DOM still works if the page restricts HTML assignment. */ }
+  for (const root of roots) {
+    for (const el of root.querySelectorAll('*')) {
+      const names = el.getAttributeNames();
+      if (names.length < 2) continue;
+      for (const name of names) {
+        const value = el.getAttribute(name) || '';
+        const end = value.indexOf('>');
+        if (end < 0 || !/<\/?[a-z]/i.test(value.slice(end + 1))) continue;
+        const strayName = names.some((n) => /["'<]/.test(n));
+        // Two adjacent missing quotes can leave only a bare name after a tag
+        // ending in an unfinished assignment, e.g. <section class="a><div id="b>.
+        const assignment = /<[a-z][^<>]*\s[\w:-]+=\s*$/i.test(value.slice(end + 1))
+          && names.some((n) => n !== name && (!el.getAttribute(n) || /["']$/.test(el.getAttribute(n))));
+        if (!strayName && !assignment && !(root !== document && names.includes('data-check-eof'))) continue;
+        const tag = el.localName;
+        const prefix = end <= 32 ? value.slice(0, end) : null;
+        if (!found.some((f) => f.tag === tag && f.name === name && f.prefix === prefix)) {
+          found.push({ tag, name, prefix });
+          if (found.length === 3) return { found, hasMenus };
+        }
+        break;
       }
-      break;
     }
   }
   return { found, hasMenus };
@@ -608,7 +620,7 @@ function swallowedTags() {
 
 // All missing-quote locations share one fingerprint per width: correcting one can expose
 // the next tag, which is still the same parse failure. Hints are for the repair model only.
-function markupError(raw, html) {
+function markupError(raw, html, empty) {
   const identifier = (s) => typeof s === 'string' && /^[a-z][a-z0-9:_-]{0,39}$/i.test(s);
   const hints = [];
   for (const item of Array.isArray(raw) ? raw.slice(0, 3) : []) {
@@ -619,7 +631,8 @@ function markupError(raw, html) {
       for (const quote of ['"', "'"]) {
         const start = `<${tag} ${name}=${quote}${prefix}>`;
         if (html.includes(start) && html.indexOf(start) === html.lastIndexOf(start)) {
-          hint = `Replace ${start} with ${start.slice(0, -1)}${quote}>.`;
+          const exact = `Replace ${start} with ${start.slice(0, -1)}${quote}>.`;
+          if (exact.length <= MESSAGE_MAX) hint = exact;
           break;
         }
       }
@@ -627,9 +640,21 @@ function markupError(raw, html) {
     hints.push(hint);
   }
   if (!hints.length) return null;
-  const message = 'The missing quote swallowed later elements. Fix this before treating null references or waiting for elements.';
+  const cause = 'The missing quote swallowed later elements.';
+  const advice = 'Fix this before treating null references or waiting for elements.';
+  const message = `${cause} ${advice}`;
   const record = errorRecord({ name: 'MarkupError', message }, 'load');
-  record.message = pageText(`${hints.join(' ')} ${message}`, MESSAGE_MAX);
+  let text = hints[0];
+  for (const hint of hints.slice(1)) {
+    if (text.length + 1 + hint.length <= MESSAGE_MAX) text += ` ${hint}`;
+  }
+  const context = 'An empty dropdown was visible. ';
+  if (empty && context.length + text.length <= MESSAGE_MAX) text = context + text;
+  for (const sentence of [cause, advice]) {
+    if (text.length + 1 + sentence.length > MESSAGE_MAX) break;
+    text += ` ${sentence}`;
+  }
+  record.message = pageText(text, MESSAGE_MAX);
   return record;
 }
 
@@ -846,9 +871,10 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
       };
       let probingMenu = false;
       page.on('pageerror', (error) => {
-        const record = errorRecord(error, phase);
-        if (probingMenu) record.message = pageText(`While changing a dropdown: ${record.message}`, MESSAGE_MAX);
-        keep(record);
+        const failure = probingMenu
+          ? { name: error.name, message: `While changing a dropdown: ${error.message}` }
+          : error;
+        keep(errorRecord(failure, phase));
       });
       await page.setContent(HOST, { waitUntil: 'load' });
       const frameElement = await page.$('#f');
@@ -1023,23 +1049,21 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
       await waitUntil(watchUntil, signal);
       // Finish the full primary watch first. A menu can reset the lesson and cancel
       // a pending button callback. Nothing mandatory may wait behind these probes.
-      const inspected = await optionalProbe(swallowedTags);
+      const inspected = await optionalProbe(swallowedTags, html);
       if (inspected === HUNG || inspected === SKIPPED) return result({ shot, control });
-      const markup = markupError(inspected?.found, html);
-      if (markup) diagnostics.push(markup);
+      let empty = false;
       if (inspected?.hasMenus === true) {
         probingMenu = true;
         const menus = await optionalProbe(probeMenus);
-        // Empty can be intentional. It is context for a proven error, never its own
-        // failure: the backend rolls back a repair if a new fingerprint appears.
-        if (markup && menus?.empty === true) {
-          markup.message = pageText(`An empty dropdown was visible. ${markup.message}`, MESSAGE_MAX);
-        }
+        empty = menus?.empty === true;
         if (menus?.changed === true) {
           await waitUntil(Math.min(Date.now() + 250, deadlineAt - o.answerReserveMs), signal);
         }
         probingMenu = false;
       }
+      // Empty can be intentional. Use it only as context for a proven error.
+      const markup = markupError(inspected?.found, html, empty);
+      if (markup) diagnostics.push(markup);
       return result({ shot, control });
     } finally {
       // A width that ends early (an error, the deadline) still reports, so the other width never waits on it.

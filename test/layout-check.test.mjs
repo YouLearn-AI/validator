@@ -537,6 +537,33 @@ describe('layout check (Chromium)', { timeout: 300_000 }, () => {
     assert.deepEqual(r.errors.map((e) => e.message), ['button ran']);
   });
 
+  test('an unfinished final quote is visible in the inert source, without executing scripts twice', async () => {
+    const check = checker();
+    for (const quote of ['"', "'"]) {
+      const html = page(`<script>if (window.ran) throw Error('twice'); window.ran = true;</script>
+        <div id=${quote}target><button>Go</button></div>`);
+      const r = await check({ html, widths: [390] });
+      assert.deepEqual(r.errors.map((e) => e.name), ['MarkupError']);
+      assert.ok(r.errors[0].message.includes(`Replace <div id=${quote}target> with <div id=${quote}target${quote}>`));
+    }
+  });
+
+  test('two malformed attributes on the same type of tag get distinct complete hints', async () => {
+    const html = page('<div id="first><b class="x">Hi</b></div><div id="second><b class="y">Bye</b></div>');
+    const r = await checker()({ html, widths: [390] });
+    assert.equal(r.errors.length, 1);
+    assert.match(r.errors[0].message, /with <div id="first">.*with <div id="second">/);
+    assert.ok(r.errors[0].message.length <= 200);
+  });
+
+  test('the same exception from a button and a menu keeps both contexts', async () => {
+    const html = page(`<button onclick="throw Error('shared')">Start</button>
+      <select onchange="throw Error('shared')"><option>A</option><option>B</option></select>`);
+    const r = await checker()({ html, widths: [390] });
+    assert.deepEqual(r.errors.map((e) => e.message), ['shared', 'While changing a dropdown: shared']);
+    assert.notEqual(r.errors[0].fp, r.errors[1].fp);
+  });
+
   test('text cut by its own overflow-hidden box is "cut"', async () => {
     const r = await checker()({ html: PAGES.clipSelf });
     assert.deepEqual(r.findings.filter((f) => f.type === 'cut').map((f) => f.width).sort(), [1280, 390], JSON.stringify(r.findings));
