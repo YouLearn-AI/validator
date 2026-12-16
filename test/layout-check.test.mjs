@@ -613,6 +613,13 @@ describe('layout check (Chromium)', { timeout: 300_000 }, () => {
     assert.deepEqual(r.errors.map((e) => e.message), ['While changing a dropdown: second menu']);
   });
 
+  test('an adjacent quote error in the document body survives fragment parsing', async () => {
+    const html = '<!doctype html><html><body class="a><div id="b><p class="c">Hi</p></div></body></html>';
+    const r = await checker()({ html, widths: [390] });
+    assert.equal(r.errors[0]?.name, 'MarkupError');
+    assert.match(r.errors[0].message, /body class="a>/);
+  });
+
   test('text cut by its own overflow-hidden box is "cut"', async () => {
     const r = await checker()({ html: PAGES.clipSelf });
     assert.deepEqual(r.findings.filter((f) => f.type === 'cut').map((f) => f.width).sort(), [1280, 390], JSON.stringify(r.findings));

@@ -608,7 +608,10 @@ function swallowedTags(html) {
         const strayName = names.some((n) => /["'<]/.test(n));
         // Two adjacent missing quotes can leave only a bare name after a tag
         // ending in an unfinished assignment, e.g. <section class="a><div id="b>.
-        const assignment = root !== document && /<[a-z][^<>]*\s[\w:-]+=\s*$/i.test(value.slice(end + 1))
+        const assignment = /<[a-z][^<>]*\s[\w:-]+=\s*$/i.test(value.slice(end + 1))
+          // Fragments omit html/head/body. In the live DOM require literal source
+          // evidence as well, since the browser has already decoded entities.
+          && (root !== document || html.includes(value))
           && names.some((n) => n !== name && (!el.getAttribute(n) || /["']$/.test(el.getAttribute(n))));
         if (!strayName && !assignment && !unfinished) continue;
         const tag = el.localName;
