@@ -11,9 +11,9 @@
 //   covered  - canvas text painted over later, or SVG text under a shape drawn after it
 //   wide     - the page is wider than the screen
 // The page is measured 2.5, 4.5 and 6.5 s after its frame's load event; a finding counts when seen in 2 of the 3
-// samples (a page-too-wide finding always counts). Check for tags swallowed by broken markup, use the first control
-// as the clip renderer does (pickControl, video-renderer.mjs) and try up to two menus. Watch for script errors
-// and menus that stay empty for 2 s more. The answer: up to 20 findings in priority order, errors as fingerprints
+// samples (a page-too-wide finding always counts). Use the first control as the clip renderer does (pickControl,
+// video-renderer.mjs) and watch for errors for 2 s. Then check for swallowed tags and try up to two dropdowns
+// if time remains. The answer: up to 20 findings in priority order, errors as fingerprints
 // per width and phase, each width's screenshot with its findings boxed and numbered, and timings.
 //
 // The page runs in the GuardedBrowser (guarded-browser.mjs): the sandbox on and every request through the egress
@@ -581,6 +581,7 @@ function measure() {
 // leave a quote in an attribute name, or a new "name=value" pair if it ate an assignment.
 function swallowedTags() {
   const found = [];
+  const hasMenus = !!document.querySelector('select');
   for (const el of document.querySelectorAll('*')) {
     const names = el.getAttributeNames();
     if (names.length < 2) continue;
@@ -589,75 +590,69 @@ function swallowedTags() {
       const end = value.indexOf('>');
       if (end < 0 || !/<\/?[a-z]/i.test(value.slice(end + 1))) continue;
       const strayName = names.some((n) => /["'<]/.test(n));
-      const assignment = /\s[\w:-]+=\s*$/.test(value)
-        && names.some((n) => n !== name && /["']$/.test(el.getAttribute(n)));
+      // Two adjacent missing quotes can leave only a bare name after a tag
+      // ending in an unfinished assignment, e.g. <section class="a><div id="b>.
+      const assignment = /<[a-z][^<>]*\s[\w:-]+=\s*$/i.test(value.slice(end + 1))
+        && names.some((n) => n !== name && (!el.getAttribute(n) || /["']$/.test(el.getAttribute(n))));
       if (!strayName && !assignment) continue;
       const tag = el.localName;
       if (!found.some((f) => f.tag === tag && f.name === name)) {
         found.push({ tag, name, prefix: end <= 32 ? value.slice(0, end) : null });
-        if (found.length === 3) return found;
+        if (found.length === 3) return { found, hasMenus };
       }
       break;
     }
   }
-  return found;
+  return { found, hasMenus };
 }
 
-// Give the repair a short, unique search string when we can verify it against the
-// original source. Fingerprint the affected element/attribute, independent of the hint.
-function markupErrors(raw, html) {
+// All missing-quote locations share one fingerprint per width: correcting one can expose
+// the next tag, which is still the same parse failure. Hints are for the repair model only.
+function markupError(raw, html) {
   const identifier = (s) => typeof s === 'string' && /^[a-z][a-z0-9:_-]{0,39}$/i.test(s);
-  const errors = [];
+  const hints = [];
   for (const item of Array.isArray(raw) ? raw.slice(0, 3) : []) {
     if (!identifier(item?.tag) || !identifier(item.name)) continue;
     const { tag, name, prefix } = item;
-    const message = `In <${tag}>, the ${name} attribute swallowed later HTML. Check for a missing closing quote.`;
-    const record = errorRecord({ name: 'MarkupError', message }, 'load');
+    let hint = `Check the closing quote of ${name} in <${tag}>.`;
     if (typeof prefix === 'string' && /^[\w .:-]{0,32}$/.test(prefix)) {
       for (const quote of ['"', "'"]) {
         const start = `<${tag} ${name}=${quote}${prefix}>`;
         if (html.includes(start) && html.indexOf(start) === html.lastIndexOf(start)) {
-          record.message = pageText(`Replace ${start} with ${start.slice(0, -1)}${quote}>. The missing quote swallowed later elements. Fix this before treating null references or waiting for elements.`, MESSAGE_MAX);
+          hint = `Replace ${start} with ${start.slice(0, -1)}${quote}>.`;
           break;
         }
       }
     }
-    errors.push(record);
+    hints.push(hint);
   }
-  return errors;
+  if (!hints.length) return null;
+  const message = 'The missing quote swallowed later elements. Fix this before treating null references or waiting for elements.';
+  const record = errorRecord({ name: 'MarkupError', message }, 'load');
+  record.message = pageText(`${hints.join(' ')} ${message}`, MESSAGE_MAX);
+  return record;
 }
 
-// In the page, track the same visible dropdown from before any input through the existing watch.
-// Ignore list boxes (a transfer target can start empty) and menus still waiting on an untried parent.
-function checkSelects(mode) {
-  const menus = document.querySelectorAll('select');
-  const usable = (menu) => menu.isConnected && !menu.multiple && menu.size <= 1 && !menu.matches(':disabled')
-    && !menu.closest('[inert], [aria-disabled="true"], [aria-busy="true"], [aria-hidden="true"]')
-    && menu.checkVisibility({ opacityProperty: true, visibilityProperty: true })
-    && menu.getClientRects().length > 0;
-  if (mode === 'initial') {
-    const empty = Array.from(menus).filter((menu) => !menu.options.length && usable(menu));
-    if (window.__lc) window.__lc.emptyMenus = new WeakSet(empty);
-    return empty.length > 0;
-  }
-  if (mode === 'confirm') {
-    return Array.from(menus).some((menu) => window.__lc?.emptyMenus?.has(menu)
-      && !menu.options.length && usable(menu));
-  }
-  // Recheck each menu because the previous handler may have replaced or disabled it.
+// In the page, try a real alternative in at most two enabled dropdowns. Ignore list
+// boxes, disabled groups and hidden placeholders. A dependency can replace the next menu.
+function probeMenus() {
   let changed = 0;
-  for (const menu of menus) {
-    if (!usable(menu)) continue;
+  let empty = false;
+  for (const menu of document.querySelectorAll('select')) {
+    if (!menu.isConnected || menu.multiple || menu.size > 1 || menu.matches(':disabled')
+      || menu.closest('[inert], [aria-disabled="true"], [aria-busy="true"], [aria-hidden="true"]')
+      || !menu.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+      || !menu.getClientRects().length) continue;
+    if (!menu.options.length) empty = true;
     const option = Array.from(menu.options).find((item) => !item.selected && item.value !== ''
       && !item.matches(':disabled') && !item.closest('[hidden]'));
     if (!option) continue;
-    if (changed === 2) return false;
     menu.selectedIndex = option.index;
     menu.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     menu.dispatchEvent(new Event('change', { bubbles: true }));
-    changed++;
+    if (++changed === 2) break;
   }
-  return true;
+  return { changed: changed > 0, empty };
 }
 
 // Strings from the page: control characters out, shortened. Anything that isn't a string is empty.
@@ -983,12 +978,6 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
       // A page that stopped answering: what was measured, and its "Hang" error.
       if (hung) return result({});
 
-      const malformed = await optionalProbe(swallowedTags);
-      if (malformed === HUNG) return result({});
-      diagnostics.push(...markupErrors(malformed, html));
-      const emptyMenus = await optionalProbe(checkSelects, 'initial');
-      if (emptyMenus === HUNG) return result({});
-
       stage('screenshot');
       let shot = null;
       const frameBox = await frameElement.boundingBox();
@@ -1025,10 +1014,6 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
         })());
         if (used === HUNG) return result({ shot, control });
       }
-      probingMenu = true;
-      const triedMenus = await optionalProbe(checkSelects, 'probe');
-      probingMenu = false;
-      if (triedMenus === HUNG) return result({ shot, control });
       // Cut to the deadline less the reserve: a page whose steps were slow still answers, instead of "timed_out".
       const now = Date.now();
       const watchUntil = Math.min(now + o.controlWatchMs, deadlineAt - o.answerReserveMs);
@@ -1036,14 +1021,24 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
         log.info(`[CHECK_LAYOUT] control watch cut width=${width} ms=${Math.max(0, watchUntil - now)}`);
       }
       await waitUntil(watchUntil, signal);
-      if (emptyMenus === true && triedMenus === true && watchUntil - now === o.controlWatchMs) {
-        const stillEmpty = await optionalProbe(checkSelects, 'confirm');
-        if (stillEmpty === true) {
-          diagnostics.push(errorRecord({
-            name: 'EmptySelect',
-            message: 'A visible, enabled <select> stayed empty. If choices should be available on load, check initialization and missing DOM nodes. Preserve intentional empty states.',
-          }, 'load'));
+      // Finish the full primary watch first. A menu can reset the lesson and cancel
+      // a pending button callback. Nothing mandatory may wait behind these probes.
+      const inspected = await optionalProbe(swallowedTags);
+      if (inspected === HUNG || inspected === SKIPPED) return result({ shot, control });
+      const markup = markupError(inspected?.found, html);
+      if (markup) diagnostics.push(markup);
+      if (inspected?.hasMenus === true) {
+        probingMenu = true;
+        const menus = await optionalProbe(probeMenus);
+        // Empty can be intentional. It is context for a proven error, never its own
+        // failure: the backend rolls back a repair if a new fingerprint appears.
+        if (markup && menus?.empty === true) {
+          markup.message = pageText(`An empty dropdown was visible. ${markup.message}`, MESSAGE_MAX);
         }
+        if (menus?.changed === true) {
+          await waitUntil(Math.min(Date.now() + 250, deadlineAt - o.answerReserveMs), signal);
+        }
+        probingMenu = false;
       }
       return result({ shot, control });
     } finally {

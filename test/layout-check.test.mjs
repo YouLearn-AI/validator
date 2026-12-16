@@ -425,7 +425,8 @@ describe('layout check (Chromium)', { timeout: 300_000 }, () => {
     assert.equal(broken.status, 'ok');
     for (const width of [390, 1280]) {
       const errors = broken.errors.filter((e) => e.width === width);
-      assert.deepEqual(errors.map((e) => e.name), ['MarkupError', 'EmptySelect']);
+      assert.deepEqual(errors.map((e) => e.name), ['MarkupError']);
+      assert.match(errors[0].message, /empty dropdown/);
       assert.match(errors[0].message, /Replace <section class="panel> with <section class="panel">.*quote/);
       assert.ok(errors.every((e) => e.phase === 'load'));
     }
@@ -433,9 +434,9 @@ describe('layout check (Chromium)', { timeout: 300_000 }, () => {
     assert.deepEqual(fixed.errors, []);
   });
 
-  test('a visible empty select can fail silently even with well-formed markup', async () => {
+  test('an empty dropdown alone cannot trigger a repair or veto a good edit', async () => {
     const result = await checker()({ html: page('<select></select>'), widths: [390] });
-    assert.deepEqual(result.errors.map((e) => e.name), ['EmptySelect']);
+    assert.deepEqual(result.errors, []);
   });
 
   test('the select probe exercises alternatives alongside the first control and catches a broken handler', async () => {
@@ -477,9 +478,10 @@ describe('layout check (Chromium)', { timeout: 300_000 }, () => {
     const check = checker();
     const both = await check({ html: page(first + second), widths: [390] });
     const partial = await check({ html: page(second), widths: [390] });
-    assert.deepEqual(both.errors.map((e) => e.name), ['MarkupError', 'MarkupError']);
+    assert.deepEqual(both.errors.map((e) => e.name), ['MarkupError']);
+    assert.match(both.errors[0].message, /div id="outer/);
     assert.match(both.errors[0].message, /section class='box/);
-    assert.equal(partial.errors[0].fp, both.errors[1].fp);
+    assert.equal(partial.errors[0].fp, both.errors[0].fp);
   });
 
   test('a clear button and untried dependent menus do not cause empty-menu warnings', async () => {
@@ -498,6 +500,41 @@ describe('layout check (Chromium)', { timeout: 300_000 }, () => {
     const r = await checker({ deadlineMs: 3500, minHangConfirmMs: 4000 })({ html, widths: [390] });
     assert.equal(r.status, 'ok');
     assert.deepEqual(r.errors.map((e) => e.message), ['load']);
+  });
+
+  test('an adjacent missing quote does not undo a partial repair as a new failure', async () => {
+    const check = checker();
+    const both = await check({ html: page('<section class="a><div id="b><p class="c">Hello</p></div></section>'), widths: [390] });
+    const partial = await check({ html: page('<section class="a"><div id="b><p class="c">Hello</p></div></section>'), widths: [390] });
+    assert.equal(both.errors[0]?.name, 'MarkupError');
+    assert.match(both.errors[0].message, /section class="a>/);
+    assert.match(partial.errors[0].message, /div id="b>/);
+    assert.equal(both.errors[0].fp, partial.errors[0].fp);
+  });
+
+  test('the dropdown cannot clear a delayed button error and gets its own watch', async () => {
+    const html = page(`<button onclick="window.job = setTimeout(() => { throw Error('delayed button'); }, 160)">Start</button>
+      <select onchange="clearTimeout(window.job); setTimeout(() => { throw Error('delayed menu'); }, 50)">
+        <option>A</option><option>B</option>
+      </select>`);
+    const result = await checker()({ html, widths: [390] });
+    assert.deepEqual(result.errors.map((e) => e.message), ['delayed button', 'While changing a dropdown: delayed menu']);
+  });
+
+  test('an optional probe running out of time preserves the completed button check', async () => {
+    const html = page(`<button onclick="throw Error('button ran')">Start</button>
+      <select>
+        <option>A</option><option>B</option>
+      </select><script>document.querySelector('select').addEventListener('change', () => {
+        const end = performance.now() + 3000;
+        while (performance.now() < end) {}
+      });</script>`);
+    const logs = [];
+    const options = { deadlineMs: 3400, answerReserveMs: 600, stepTimeoutMs: 2200, minHangConfirmMs: 500 };
+    const r = await checker(options, { ...silent, info: (line) => logs.push(line) })({ html, widths: [390] });
+    assert.equal(r.status, 'ok');
+    assert.ok(logs.some((line) => line.includes('stage=control') && line.includes('outcome=unconfirmed')));
+    assert.deepEqual(r.errors.map((e) => e.message), ['button ran']);
   });
 
   test('text cut by its own overflow-hidden box is "cut"', async () => {
