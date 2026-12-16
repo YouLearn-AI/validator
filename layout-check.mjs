@@ -607,6 +607,8 @@ function swallowedTags(html) {
         // Two adjacent missing quotes can leave only a bare name after a tag
         // ending in an unfinished assignment, e.g. <section class="a><div id="b>.
         const assignment = /<[a-z][^<>]*\s[\w:-]+=\s*$/i.test(value.slice(end + 1))
+          // Decoded &gt;&lt; in a tooltip plus a boolean attribute is not a broken tag.
+          && html.includes(value)
           && names.some((n) => n !== name && (!el.getAttribute(n) || /["']$/.test(el.getAttribute(n))));
         if (!strayName && !assignment && !unfinished) continue;
         const tag = el.localName;
@@ -665,23 +667,27 @@ function markupError(raw, html, empty) {
 // In the page, try a real alternative in at most two enabled dropdowns. Ignore list
 // boxes, disabled groups and hidden placeholders. A dependency can replace the next menu.
 function probeMenus() {
-  let changed = 0;
+  const changed = new Set();
   let empty = false;
-  for (const menu of document.querySelectorAll('select')) {
-    if (!menu.isConnected || menu.multiple || menu.size > 1 || menu.matches(':disabled')
-      || menu.closest('[inert], [aria-disabled="true"], [aria-busy="true"], [aria-hidden="true"]')
-      || !menu.checkVisibility({ opacityProperty: true, visibilityProperty: true })
-      || !menu.getClientRects().length) continue;
-    if (!menu.options.length) empty = true;
-    const option = Array.from(menu.options).find((item) => !item.selected && item.value !== ''
-      && !item.matches(':disabled') && !item.closest('[hidden]'));
-    if (!option) continue;
-    menu.selectedIndex = option.index;
-    menu.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-    menu.dispatchEvent(new Event('change', { bubbles: true }));
-    if (++changed === 2) break;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    for (const menu of document.querySelectorAll('select')) {
+      if (changed.has(menu) || !menu.isConnected || menu.multiple || menu.size > 1 || menu.matches(':disabled')
+        || menu.closest('[inert], [aria-disabled="true"], [aria-busy="true"], [aria-hidden="true"]')
+        || !menu.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+        || !menu.getClientRects().length) continue;
+      if (!menu.options.length) empty = true;
+      const option = Array.from(menu.options).find((item) => !item.selected && item.value !== ''
+        && !item.matches(':disabled') && !item.closest('[hidden]'));
+      if (!option) continue;
+      changed.add(menu);
+      menu.selectedIndex = option.index;
+      menu.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      menu.dispatchEvent(new Event('change', { bubbles: true }));
+      break;
+    }
+    if (changed.size === 0) break;
   }
-  return { changed: changed > 0, empty };
+  return { changed: changed.size > 0, empty };
 }
 
 // Strings from the page: control characters out, shortened. Anything that isn't a string is empty.
@@ -1061,7 +1067,7 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
         const menus = await optionalProbe(probeMenus);
         empty = menus?.empty === true;
         if (menus?.changed === true) {
-          await waitUntil(Math.min(Date.now() + 250, deadlineAt - o.answerReserveMs), signal);
+          await waitUntil(Math.min(Date.now() + o.controlWatchMs, deadlineAt - o.answerReserveMs), signal);
         }
       }
       // Empty can be intentional. Use it only as context for a proven error.

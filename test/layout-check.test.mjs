@@ -578,6 +578,27 @@ describe('layout check (Chromium)', { timeout: 300_000 }, () => {
     assert.match(r.errors[0].message, /quote of class in <div>/);
   });
 
+  test('escaped HTML next to a boolean attribute is valid even when the example ends with an equals sign', async () => {
+    const r = await checker()({ html: page('<input disabled title="example&gt;&lt;div id=">'), widths: [390] });
+    assert.deepEqual(r.errors, []);
+  });
+
+  test('probe the rebuilt dependent menu and keep its delayed error inside the control watch', async () => {
+    const html = page(`<select id="first"><option>A</option><option>B</option></select>
+      <select id="child"></select>
+      <script>
+        document.querySelector('#first').onchange = () => {
+          const menu = document.createElement('select');
+          menu.add(new Option('X'));
+          menu.add(new Option('Y'));
+          menu.onchange = () => setTimeout(() => { throw Error('dependent menu'); }, 350);
+          document.querySelector('#child').replaceWith(menu);
+        };
+      </script>`);
+    const result = await checker({ controlWatchMs: 600 })({ html, widths: [390] });
+    assert.deepEqual(result.errors.map((e) => e.message), ['dependent menu']);
+  });
+
   test('text cut by its own overflow-hidden box is "cut"', async () => {
     const r = await checker()({ html: PAGES.clipSelf });
     assert.deepEqual(r.findings.filter((f) => f.type === 'cut').map((f) => f.width).sort(), [1280, 390], JSON.stringify(r.findings));
