@@ -595,7 +595,11 @@ function swallowedTags(html) {
     for (const el of root.querySelectorAll('*')) {
       const names = el.getAttributeNames();
       if (names.length < 2) continue;
-      for (const name of names) {
+      const eof = root !== document ? names.indexOf('data-check-eof') : -1;
+      // The spare single quote becomes a bare attribute for a double-quoted value.
+      // Earlier attributes may contain valid literal markup such as a tooltip.
+      const unfinished = eof > 0 ? names[eof - (names[eof - 1] === "'" ? 2 : 1)] : null;
+      for (const name of unfinished ? [unfinished] : names) {
         const value = el.getAttribute(name) || '';
         const end = value.indexOf('>');
         if (end < 0 || !/<\/?[a-z]/i.test(value.slice(end + 1))) continue;
@@ -604,7 +608,7 @@ function swallowedTags(html) {
         // ending in an unfinished assignment, e.g. <section class="a><div id="b>.
         const assignment = /<[a-z][^<>]*\s[\w:-]+=\s*$/i.test(value.slice(end + 1))
           && names.some((n) => n !== name && (!el.getAttribute(n) || /["']$/.test(el.getAttribute(n))));
-        if (!strayName && !assignment && !(root !== document && names.includes('data-check-eof'))) continue;
+        if (!strayName && !assignment && !unfinished) continue;
         const tag = el.localName;
         const prefix = end <= 32 ? value.slice(0, end) : null;
         if (!found.some((f) => f.tag === tag && f.name === name && f.prefix === prefix)) {
@@ -869,9 +873,10 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
         errors.set(key, record);
         perPhase[record.phase] += 1;
       };
-      let probingMenu = false;
       page.on('pageerror', (error) => {
-        const failure = probingMenu
+        // Only synchronous dispatch proves attribution. A timer that fires during the
+        // menu watch must retain its original fingerprint for the backend's recheck.
+        const failure = /^\s*at probeMenus \(/m.test(error.stack || '')
           ? { name: error.name, message: `While changing a dropdown: ${error.message}` }
           : error;
         keep(errorRecord(failure, phase));
@@ -1053,13 +1058,11 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
       if (inspected === HUNG || inspected === SKIPPED) return result({ shot, control });
       let empty = false;
       if (inspected?.hasMenus === true) {
-        probingMenu = true;
         const menus = await optionalProbe(probeMenus);
         empty = menus?.empty === true;
         if (menus?.changed === true) {
           await waitUntil(Math.min(Date.now() + 250, deadlineAt - o.answerReserveMs), signal);
         }
-        probingMenu = false;
       }
       // Empty can be intentional. Use it only as context for a proven error.
       const markup = markupError(inspected?.found, html, empty);

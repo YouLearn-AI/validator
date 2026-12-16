@@ -518,7 +518,7 @@ describe('layout check (Chromium)', { timeout: 300_000 }, () => {
         <option>A</option><option>B</option>
       </select>`);
     const result = await checker()({ html, widths: [390] });
-    assert.deepEqual(result.errors.map((e) => e.message), ['delayed button', 'While changing a dropdown: delayed menu']);
+    assert.deepEqual(result.errors.map((e) => e.message), ['delayed button', 'delayed menu']);
   });
 
   test('an optional probe running out of time preserves the completed button check', async () => {
@@ -562,6 +562,20 @@ describe('layout check (Chromium)', { timeout: 300_000 }, () => {
     const r = await checker()({ html, widths: [390] });
     assert.deepEqual(r.errors.map((e) => e.message), ['shared', 'While changing a dropdown: shared']);
     assert.notEqual(r.errors[0].fp, r.errors[1].fp);
+  });
+
+  test('a repeating timer keeps one fingerprint when it fires during the dropdown watch', async () => {
+    const html = page(`<select><option>A</option><option>B</option></select>
+      <script>setInterval(() => { throw Error('timer'); }, 50)</script>`);
+    const r = await checker()({ html, widths: [390] });
+    assert.deepEqual(r.errors.map((e) => e.message), ['timer', 'timer']);
+    assert.equal(r.errors[0].fp, r.errors[1].fp);
+  });
+
+  test('an unfinished attribute after a valid tooltip is the one the hint names', async () => {
+    const html = page('<div data-tip="<b>x</b>" class="lost><button>Go</button></div>');
+    const r = await checker()({ html, widths: [390] });
+    assert.match(r.errors[0].message, /quote of class in <div>/);
   });
 
   test('text cut by its own overflow-hidden box is "cut"', async () => {
