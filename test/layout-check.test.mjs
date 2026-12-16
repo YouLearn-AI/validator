@@ -411,6 +411,65 @@ describe('layout check (Chromium)', { timeout: 300_000 }, () => {
     assert.equal(r.findings.length, 0);
   });
 
+  test('a missing attribute quote can swallow the node needed to initialise the controls', async () => {
+    const lesson = (end) => page(`<select id="season"></select><button>Start</button>
+      <section class="panel${end}><h2>Seasons</h2><div id="chart"></div></section>
+      <script>
+        function start() {
+          if (!document.getElementById('chart')) return;
+          document.getElementById('season').add(new Option('Summer'));
+        }
+        start();
+      </script>`);
+    const broken = await checker()({ html: lesson('') });
+    assert.equal(broken.status, 'ok');
+    for (const width of [390, 1280]) {
+      const errors = broken.errors.filter((e) => e.width === width);
+      assert.deepEqual(errors.map((e) => e.name), ['MarkupError', 'EmptySelect']);
+      assert.match(errors[0].message, /section.*class.*quote/i);
+      assert.ok(errors.every((e) => e.phase === 'load'));
+    }
+    const fixed = await checker()({ html: lesson('"') });
+    assert.deepEqual(fixed.errors, []);
+  });
+
+  test('a visible empty select can fail silently even with well-formed markup', async () => {
+    const result = await checker()({ html: page('<select></select>'), widths: [390] });
+    assert.deepEqual(result.errors.map((e) => e.name), ['EmptySelect']);
+  });
+
+  test('the select probe exercises alternatives alongside the first control and catches a broken handler', async () => {
+    const html = page(`<button onclick="throw new Error('button ran')">Start</button>
+      <select><option>A</option><option>B</option></select>
+      <select onchange="if (this.value === 'B') throw new TypeError('selection failed')">
+        <option>A</option><optgroup disabled><option>Disabled</option></optgroup>
+        <option hidden>Hidden</option><option>B</option>
+      </select>`);
+    const r = await checker()({ html });
+    for (const width of [390, 1280]) {
+      assert.equal(r.widths[width].control, 'button');
+      assert.deepEqual(r.errors.filter((e) => e.width === width).map((e) => [e.phase, e.message]),
+        [['control', 'button ran'], ['control', 'selection failed']]);
+    }
+  });
+
+  test('ignore inactive selects, late choices, dependent menus and literal markup in valid values', async () => {
+    const html = page(`<p title='Try > <b id="x">'>Example</p><code>&lt;b class="abc&gt;</code>
+      <div hidden><select></select></div><details><summary>More</summary><select></select></details>
+      <fieldset disabled><select></select></fieldset><div inert><select></select></div>
+      <section aria-busy="true"><select></select></section>
+      <select style="opacity:0" onchange="throw Error()"><option>A</option><option>B</option></select>
+      <select id="late"></select>
+      <select oninput="setTimeout(() => document.getElementById('child').add(new Option('Choice')), 50)">
+        <option value="">Pick one</option><option>Group</option>
+      </select>
+      <select id="child"></select>
+      <script>setTimeout(() => document.getElementById('late').add(new Option('Late')), 750)</script>`);
+    const r = await checker()({ html, widths: [390] });
+    assert.equal(r.status, 'ok');
+    assert.deepEqual(r.errors, []);
+  });
+
   test('text cut by its own overflow-hidden box is "cut"', async () => {
     const r = await checker()({ html: PAGES.clipSelf });
     assert.deepEqual(r.findings.filter((f) => f.type === 'cut').map((f) => f.width).sort(), [1280, 390], JSON.stringify(r.findings));

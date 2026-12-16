@@ -11,9 +11,9 @@
 //   covered  - canvas text painted over later, or SVG text under a shape drawn after it
 //   wide     - the page is wider than the screen
 // The page is measured 2.5, 4.5 and 6.5 s after its frame's load event; a finding counts when seen in 2 of the 3
-// samples (a page-too-wide finding always counts). Then the page's first control is used once, as the clip renderer
-// picks it (pickControl, video-renderer.mjs), and uncaught script errors are watched for 2 s more, so a repair that
-// breaks a button shows. The answer: the findings (at most 20, in priority order), the script errors as fingerprints
+// samples (a page-too-wide finding always counts). Check for tags swallowed by broken markup, use the first control
+// as the clip renderer does (pickControl, video-renderer.mjs) and try up to two menus. Watch for script errors
+// and menus that stay empty for 2 s more. The answer: up to 20 findings in priority order, errors as fingerprints
 // per width and phase, each width's screenshot with its findings boxed and numbered, and timings.
 //
 // The page runs in the GuardedBrowser (guarded-browser.mjs): the sandbox on and every request through the egress
@@ -577,6 +577,54 @@ function measure() {
   };
 }
 
+// Chromium can recover a missing quote without a script error. Look for both signs on the same
+// element: a later tag inside a value AND an illegal character in a parsed attribute name.
+// A valid title, code example or data attribute can contain literal markup on its own.
+function swallowedTag() {
+  for (const element of document.querySelectorAll('*')) {
+    const names = element.getAttributeNames();
+    if (!names.some((name) => /["'<]/.test(name))) continue;
+    for (const name of names) {
+      const value = element.getAttribute(name) || '';
+      const end = value.indexOf('>');
+      if (end >= 0 && /<\/?[a-z]/i.test(value.slice(end + 1))) {
+        return { tag: element.localName, attribute: name };
+      }
+    }
+  }
+  return null;
+}
+
+// Run in the page. Remember actual empty controls so a replacement or newly opened menu
+// cannot be mistaken for one that stayed empty throughout the watch period.
+function checkSelects(mode) {
+  const menus = document.querySelectorAll('select');
+  const usable = (menu) => menu.isConnected && !menu.matches(':disabled')
+    && !menu.closest('[inert], [aria-disabled="true"], [aria-busy="true"], [aria-hidden="true"]')
+    && menu.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+    && menu.getClientRects().length > 0;
+  if (mode === 'confirm') {
+    return Array.from(menus).some((menu) => window.__lc?.emptyMenus?.has(menu)
+      && !menu.options.length && usable(menu));
+  }
+  const empty = Array.from(menus).filter((menu) => !menu.options.length && usable(menu));
+  if (window.__lc) window.__lc.emptyMenus = new WeakSet(empty);
+  // Exercise at most two single-choice menus, in addition to the usual button/slider.
+  // Recheck each one because the previous handler may have replaced or disabled it.
+  let changed = 0;
+  for (const menu of menus) {
+    if (menu.multiple || !usable(menu)) continue;
+    const option = Array.from(menu.options).find((item) => !item.selected && item.value !== ''
+      && !item.matches(':disabled') && !item.closest('[hidden]'));
+    if (!option) continue;
+    menu.selectedIndex = option.index;
+    menu.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    menu.dispatchEvent(new Event('change', { bubbles: true }));
+    if (++changed === 2) break;
+  }
+  return empty.length > 0;
+}
+
 // Strings from the page: control characters out, shortened. Anything that isn't a string is empty.
 function pageText(value, max) {
   if (typeof value !== 'string') return '';
@@ -880,6 +928,18 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
       // A page that stopped answering: what was measured, and its "Hang" error.
       if (hung) return result({});
 
+      const malformed = await step(frame.evaluate(swallowedTag).catch(() => null));
+      if (malformed === HUNG) return result({});
+      if (malformed && malformed !== SKIPPED) {
+        const identifier = (s) => typeof s === 'string' && /^[a-z][a-z0-9:_-]{0,39}$/i.test(s);
+        const tag = identifier(malformed.tag) ? `<${malformed.tag}>` : 'an opening tag';
+        const attribute = identifier(malformed.attribute) ? `the ${malformed.attribute} attribute` : 'an attribute';
+        keep(errorRecord({
+          name: 'MarkupError',
+          message: `In ${tag}, ${attribute} swallowed later HTML. Check for a missing closing quote before the tag ends and restore the missing elements.`,
+        }, 'load'));
+      }
+
       stage('screenshot');
       let shot = null;
       const frameBox = await frameElement.boundingBox();
@@ -916,6 +976,8 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
         })());
         if (used === HUNG) return result({ shot, control });
       }
+      const emptyMenus = await step(frame.evaluate(checkSelects, 'probe').catch(() => null));
+      if (emptyMenus === HUNG) return result({ shot, control });
       // Cut to the deadline less the reserve: a page whose steps were slow still answers, instead of "timed_out".
       const now = Date.now();
       const watchUntil = Math.min(now + o.controlWatchMs, deadlineAt - o.answerReserveMs);
@@ -923,6 +985,15 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
         log.info(`[CHECK_LAYOUT] control watch cut width=${width} ms=${Math.max(0, watchUntil - now)}`);
       }
       await waitUntil(watchUntil, signal);
+      if (emptyMenus === true && watchUntil - now === o.controlWatchMs) {
+        const stillEmpty = await step(frame.evaluate(checkSelects, 'confirm').catch(() => null));
+        if (stillEmpty === true) {
+          keep(errorRecord({
+            name: 'EmptySelect',
+            message: 'A visible, enabled <select> stayed empty. Check that setup runs, the required DOM nodes exist and the menu gets its options.',
+          }, 'load'));
+        }
+      }
       return result({ shot, control });
     } finally {
       // A width that ends early (an error, the deadline) still reports, so the other width never waits on it.
