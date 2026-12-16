@@ -411,6 +411,215 @@ describe('layout check (Chromium)', { timeout: 300_000 }, () => {
     assert.equal(r.findings.length, 0);
   });
 
+  test('a missing attribute quote can swallow the node needed to initialise the controls', async () => {
+    const lesson = (end) => page(`<select id="season"></select><button>Start</button>
+      <section class="panel${end}><h2>Seasons</h2><div id="chart"></div></section>
+      <script>
+        function start() {
+          if (!document.getElementById('chart')) return;
+          document.getElementById('season').add(new Option('Summer'));
+        }
+        start();
+      </script>`);
+    const broken = await checker()({ html: lesson('') });
+    assert.equal(broken.status, 'ok');
+    for (const width of [390, 1280]) {
+      const errors = broken.errors.filter((e) => e.width === width);
+      assert.deepEqual(errors.map((e) => e.name), ['MarkupError']);
+      assert.match(errors[0].message, /empty dropdown/);
+      assert.match(errors[0].message, /Replace <section class="panel> with <section class="panel">.*quote/);
+      assert.ok(errors.every((e) => e.phase === 'load'));
+    }
+    const fixed = await checker()({ html: lesson('"') });
+    assert.deepEqual(fixed.errors, []);
+  });
+
+  test('an empty dropdown alone cannot trigger a repair or veto a good edit', async () => {
+    const result = await checker()({ html: page('<select></select>'), widths: [390] });
+    assert.deepEqual(result.errors, []);
+  });
+
+  test('the select probe exercises alternatives alongside the first control and catches a broken handler', async () => {
+    const html = page(`<button onclick="throw new Error('button ran')">Start</button>
+      <select><option>A</option><option>B</option></select>
+      <select onchange="if (this.value === 'B') throw new TypeError('selection failed')">
+        <option>A</option><optgroup disabled><option>Disabled</option></optgroup>
+        <option hidden>Hidden</option><option>B</option>
+      </select>`);
+    const r = await checker()({ html });
+    for (const width of [390, 1280]) {
+      assert.equal(r.widths[width].control, 'button');
+      assert.deepEqual(r.errors.filter((e) => e.width === width).map((e) => [e.phase, e.message]),
+        [['control', 'button ran'], ['control', 'While changing a dropdown: selection failed']]);
+    }
+  });
+
+  test('ignore inactive selects, late choices, dependent menus and literal markup in valid values', async () => {
+    const html = page(`<p title='Try > <b id="x">'>Example</p><code>&lt;b class="abc&gt;</code>
+      <div hidden><select></select></div><details><summary>More</summary><select></select></details>
+      <select multiple></select><select size="3"></select>
+      <fieldset disabled><select></select></fieldset><div inert><select></select></div>
+      <section aria-busy="true"><select></select></section>
+      <select style="opacity:0" onchange="throw Error()"><option>A</option><option>B</option></select>
+      <select id="late"></select>
+      <select oninput="setTimeout(() => document.getElementById('child').add(new Option('Choice')), 50)">
+        <option value="">Pick one</option><option>Group</option>
+      </select>
+      <select id="child"></select>
+      <script>setTimeout(() => document.getElementById('late').add(new Option('Late')), 750)</script>`);
+    const r = await checker()({ html, widths: [390] });
+    assert.equal(r.status, 'ok');
+    assert.deepEqual(r.errors, []);
+  });
+
+  test('a swallowed inline assignment and a second broken tag are both reported before repair', async () => {
+    const first = `<section class='box><button onclick='mode=1'>Go</button></section>`;
+    const second = '<div id="outer><span id="inner">Text</span></div>';
+    const check = checker();
+    const both = await check({ html: page(first + second), widths: [390] });
+    const partial = await check({ html: page(second), widths: [390] });
+    assert.deepEqual(both.errors.map((e) => e.name), ['MarkupError']);
+    assert.match(both.errors[0].message, /div id="outer/);
+    assert.match(both.errors[0].message, /section class='box/);
+    assert.equal(partial.errors[0].fp, both.errors[0].fp);
+  });
+
+  test('a clear button and untried dependent menus do not cause empty-menu warnings', async () => {
+    const select = '<select><option>A</option><option>B</option></select>';
+    const html = page(`<button onclick="document.querySelector('select').replaceChildren()">Start</button>${select}`);
+    const check = checker();
+    assert.deepEqual((await check({ html, widths: [390] })).errors, []);
+    const dependent = page(select.repeat(2) + `<select onchange="throw Error('third control')">
+      <option>A</option><option>B</option></select><select></select>`);
+    assert.deepEqual((await check({ html: dependent, widths: [390] })).errors, []);
+  });
+
+  test('near the deadline optional menu probes yield to existing results', async () => {
+    const html = page(`<script>throw Error('load')</script>
+      <select onchange="for (;;) {}"><option>A</option><option>B</option></select>`);
+    const r = await checker({ deadlineMs: 3500, minHangConfirmMs: 4000 })({ html, widths: [390] });
+    assert.equal(r.status, 'ok');
+    assert.deepEqual(r.errors.map((e) => e.message), ['load']);
+  });
+
+  test('an adjacent missing quote does not undo a partial repair as a new failure', async () => {
+    const check = checker();
+    const both = await check({ html: page('<section class="a><div id="b><p class="c">Hello</p></div></section>'), widths: [390] });
+    const partial = await check({ html: page('<section class="a"><div id="b><p class="c">Hello</p></div></section>'), widths: [390] });
+    assert.equal(both.errors[0]?.name, 'MarkupError');
+    assert.match(both.errors[0].message, /section class="a>/);
+    assert.match(partial.errors[0].message, /div id="b>/);
+    assert.equal(both.errors[0].fp, partial.errors[0].fp);
+  });
+
+  test('the dropdown cannot clear a delayed button error and gets its own watch', async () => {
+    const html = page(`<button onclick="window.job = setTimeout(() => { throw Error('delayed button'); }, 160)">Start</button>
+      <select onchange="clearTimeout(window.job); setTimeout(() => { throw Error('delayed menu'); }, 50)">
+        <option>A</option><option>B</option>
+      </select>`);
+    const result = await checker()({ html, widths: [390] });
+    assert.deepEqual(result.errors.map((e) => e.message), ['delayed button', 'delayed menu']);
+  });
+
+  test('an optional probe running out of time preserves the completed button check', async () => {
+    const html = page(`<button onclick="throw Error('button ran')">Start</button>
+      <select>
+        <option>A</option><option>B</option>
+      </select><script>document.querySelector('select').addEventListener('change', () => {
+        const end = performance.now() + 3000;
+        while (performance.now() < end) {}
+      });</script>`);
+    const logs = [];
+    const options = { deadlineMs: 3400, answerReserveMs: 600, stepTimeoutMs: 2200, minHangConfirmMs: 500 };
+    const r = await checker(options, { ...silent, info: (line) => logs.push(line) })({ html, widths: [390] });
+    assert.equal(r.status, 'ok');
+    assert.ok(logs.some((line) => line.includes('stage=control') && line.includes('outcome=unconfirmed')));
+    assert.deepEqual(r.errors.map((e) => e.message), ['button ran']);
+  });
+
+  test('an unfinished final quote is visible in the inert source, without executing scripts twice', async () => {
+    const check = checker();
+    for (const quote of ['"', "'"]) {
+      const html = page(`<script>if (window.ran) throw Error('twice'); window.ran = true;</script>
+        <div id=${quote}target><button>Go</button></div>`);
+      const r = await check({ html, widths: [390] });
+      assert.deepEqual(r.errors.map((e) => e.name), ['MarkupError']);
+      assert.ok(r.errors[0].message.includes(`Replace <div id=${quote}target> with <div id=${quote}target${quote}>`));
+    }
+  });
+
+  test('two malformed attributes on the same type of tag get distinct complete hints', async () => {
+    const html = page('<div id="first><b class="x">Hi</b></div><div id="second><b class="y">Bye</b></div>');
+    const r = await checker()({ html, widths: [390] });
+    assert.equal(r.errors.length, 1);
+    assert.match(r.errors[0].message, /with <div id="first">.*with <div id="second">/);
+    assert.ok(r.errors[0].message.length <= 200);
+  });
+
+  test('the same exception from a button and a menu keeps both contexts', async () => {
+    const html = page(`<button onclick="throw Error('shared')">Start</button>
+      <select onchange="throw Error('shared')"><option>A</option><option>B</option></select>`);
+    const r = await checker()({ html, widths: [390] });
+    assert.deepEqual(r.errors.map((e) => e.message), ['shared', 'While changing a dropdown: shared']);
+    assert.notEqual(r.errors[0].fp, r.errors[1].fp);
+  });
+
+  test('a repeating timer keeps one fingerprint when it fires during the dropdown watch', async () => {
+    const html = page(`<select><option>A</option><option>B</option></select>
+      <script>setInterval(() => { throw Error('timer'); }, 50)</script>`);
+    const r = await checker()({ html, widths: [390] });
+    assert.deepEqual(r.errors.map((e) => e.message), ['timer', 'timer']);
+    assert.equal(r.errors[0].fp, r.errors[1].fp);
+  });
+
+  test('an unfinished attribute after a valid tooltip is the one the hint names', async () => {
+    const html = page('<div data-tip="<b>x</b>" class="lost><button>Go</button></div>');
+    const r = await checker()({ html, widths: [390] });
+    assert.match(r.errors[0].message, /quote of class in <div>/);
+  });
+
+  test('escaped HTML next to a boolean attribute is valid even when the example ends with an equals sign', async () => {
+    const r = await checker()({ html: page('<input disabled title="example&gt;&lt;div id=">'), widths: [390] });
+    assert.deepEqual(r.errors, []);
+  });
+
+  test('probe the rebuilt dependent menu and keep its delayed error inside the control watch', async () => {
+    const html = page(`<select id="first"><option>A</option><option>B</option></select>
+      <select id="child"></select>
+      <script>
+        document.querySelector('#first').onchange = () => {
+          const menu = document.createElement('select');
+          menu.add(new Option('X'));
+          menu.add(new Option('Y'));
+          menu.onchange = () => setTimeout(() => { throw Error('dependent menu'); }, 350);
+          document.querySelector('#child').replaceWith(menu);
+        };
+      </script>`);
+    const result = await checker({ controlWatchMs: 600 })({ html, widths: [390] });
+    assert.deepEqual(result.errors.map((e) => e.message), ['dependent menu']);
+  });
+
+  test('a character reference inside genuinely swallowed content preserves the quote diagnosis', async () => {
+    const html = page('<section class="a><p>Q&amp;A</p><div id="b><p class="c">Hi</p></div></section>');
+    const r = await checker()({ html, widths: [390] });
+    assert.equal(r.errors[0]?.name, 'MarkupError');
+    assert.match(r.errors[0].message, /section class="a>/);
+  });
+
+  test('a menu replacing itself cannot crowd out the second menu', async () => {
+    const html = page(`<select id="redraw" onchange="this.replaceWith(this.cloneNode(true))"><option>A</option><option>B</option></select>
+      <select onchange="throw Error('second menu')"><option>C</option><option>D</option></select>`);
+    const r = await checker()({ html, widths: [390] });
+    assert.deepEqual(r.errors.map((e) => e.message), ['While changing a dropdown: second menu']);
+  });
+
+  test('an adjacent quote error in the document body survives fragment parsing', async () => {
+    const html = '<!doctype html><html><body class="a><div id="b><p class="c">Hi</p></div></body></html>';
+    const r = await checker()({ html, widths: [390] });
+    assert.equal(r.errors[0]?.name, 'MarkupError');
+    assert.match(r.errors[0].message, /body class="a>/);
+  });
+
   test('text cut by its own overflow-hidden box is "cut"', async () => {
     const r = await checker()({ html: PAGES.clipSelf });
     assert.deepEqual(r.findings.filter((f) => f.type === 'cut').map((f) => f.width).sort(), [1280, 390], JSON.stringify(r.findings));
