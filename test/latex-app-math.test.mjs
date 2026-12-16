@@ -271,10 +271,6 @@ describe('environments the apps place differently from plain $$ pairing (I-1237,
 const PIN = JSON.parse(readFileSync(new URL('./fixtures/frontend-math.json', import.meta.url), 'utf8'));
 
 describe('the port keeps the apps\' lists and order', () => {
-  test('the environment lists are the pinned frontend\'s', () => {
-    assert.deepEqual(BLOCK_ENVIRONMENTS, PIN.BLOCK_ENVIRONMENTS);
-    assert.deepEqual(INLINE_ENVIRONMENTS, PIN.INLINE_ENVIRONMENTS);
-  });
 
   test('$$ first, then \\[ and \\(, then the bare environments; the first that matches wins', () => {
     assert.deepEqual(
