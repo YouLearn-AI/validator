@@ -124,7 +124,7 @@ const HUNG = Symbol('hung');
 const SKIPPED = Symbol('skipped');
 const HANG_MESSAGES = {
   load: 'The page stopped responding while it was measured (a script that never returns)',
-  control: 'The page stopped responding after its first control was used (a handler that never returns)',
+  control: 'The page stopped responding after a button, slider, diagram or menu was used (a handler that never returns)',
 };
 
 // `promise`, or a StepTimeout after `ms`.
@@ -577,52 +577,87 @@ function measure() {
   };
 }
 
-// Chromium can recover a missing quote without a script error. Look for both signs on the same
-// element: a later tag inside a value AND an illegal character in a parsed attribute name.
-// A valid title, code example or data attribute can contain literal markup on its own.
-function swallowedTag() {
-  for (const element of document.querySelectorAll('*')) {
-    const names = element.getAttributeNames();
-    if (!names.some((name) => /["'<]/.test(name))) continue;
+// Chromium can recover a missing quote without a script error. A swallowed tag can
+// leave a quote in an attribute name, or a new "name=value" pair if it ate an assignment.
+function swallowedTags() {
+  const found = [];
+  for (const el of document.querySelectorAll('*')) {
+    const names = el.getAttributeNames();
+    if (names.length < 2) continue;
     for (const name of names) {
-      const value = element.getAttribute(name) || '';
+      const value = el.getAttribute(name) || '';
       const end = value.indexOf('>');
-      if (end >= 0 && /<\/?[a-z]/i.test(value.slice(end + 1))) {
-        return { tag: element.localName, attribute: name };
+      if (end < 0 || !/<\/?[a-z]/i.test(value.slice(end + 1))) continue;
+      const strayName = names.some((n) => /["'<]/.test(n));
+      const assignment = /\s[\w:-]+=\s*$/.test(value)
+        && names.some((n) => n !== name && /["']$/.test(el.getAttribute(n)));
+      if (!strayName && !assignment) continue;
+      const tag = el.localName;
+      if (!found.some((f) => f.tag === tag && f.name === name)) {
+        found.push({ tag, name, prefix: end <= 32 ? value.slice(0, end) : null });
+        if (found.length === 3) return found;
       }
+      break;
     }
   }
-  return null;
+  return found;
 }
 
-// Run in the page. Remember actual empty controls so a replacement or newly opened menu
-// cannot be mistaken for one that stayed empty throughout the watch period.
+// Give the repair a short, unique search string when we can verify it against the
+// original source. Fingerprint the affected element/attribute, independent of the hint.
+function markupErrors(raw, html) {
+  const identifier = (s) => typeof s === 'string' && /^[a-z][a-z0-9:_-]{0,39}$/i.test(s);
+  const errors = [];
+  for (const item of Array.isArray(raw) ? raw.slice(0, 3) : []) {
+    if (!identifier(item?.tag) || !identifier(item.name)) continue;
+    const { tag, name, prefix } = item;
+    const message = `In <${tag}>, the ${name} attribute swallowed later HTML. Check for a missing closing quote.`;
+    const record = errorRecord({ name: 'MarkupError', message }, 'load');
+    if (typeof prefix === 'string' && /^[\w .:-]{0,32}$/.test(prefix)) {
+      for (const quote of ['"', "'"]) {
+        const start = `<${tag} ${name}=${quote}${prefix}>`;
+        if (html.includes(start) && html.indexOf(start) === html.lastIndexOf(start)) {
+          record.message = pageText(`Replace ${start} with ${start.slice(0, -1)}${quote}>. The missing quote swallowed later elements. Fix this before treating null references or waiting for elements.`, MESSAGE_MAX);
+          break;
+        }
+      }
+    }
+    errors.push(record);
+  }
+  return errors;
+}
+
+// In the page, track the same visible dropdown from before any input through the existing watch.
+// Ignore list boxes (a transfer target can start empty) and menus still waiting on an untried parent.
 function checkSelects(mode) {
   const menus = document.querySelectorAll('select');
-  const usable = (menu) => menu.isConnected && !menu.matches(':disabled')
+  const usable = (menu) => menu.isConnected && !menu.multiple && menu.size <= 1 && !menu.matches(':disabled')
     && !menu.closest('[inert], [aria-disabled="true"], [aria-busy="true"], [aria-hidden="true"]')
     && menu.checkVisibility({ opacityProperty: true, visibilityProperty: true })
     && menu.getClientRects().length > 0;
+  if (mode === 'initial') {
+    const empty = Array.from(menus).filter((menu) => !menu.options.length && usable(menu));
+    if (window.__lc) window.__lc.emptyMenus = new WeakSet(empty);
+    return empty.length > 0;
+  }
   if (mode === 'confirm') {
     return Array.from(menus).some((menu) => window.__lc?.emptyMenus?.has(menu)
       && !menu.options.length && usable(menu));
   }
-  const empty = Array.from(menus).filter((menu) => !menu.options.length && usable(menu));
-  if (window.__lc) window.__lc.emptyMenus = new WeakSet(empty);
-  // Exercise at most two single-choice menus, in addition to the usual button/slider.
-  // Recheck each one because the previous handler may have replaced or disabled it.
+  // Recheck each menu because the previous handler may have replaced or disabled it.
   let changed = 0;
   for (const menu of menus) {
-    if (menu.multiple || !usable(menu)) continue;
+    if (!usable(menu)) continue;
     const option = Array.from(menu.options).find((item) => !item.selected && item.value !== ''
       && !item.matches(':disabled') && !item.closest('[hidden]'));
     if (!option) continue;
+    if (changed === 2) return false;
     menu.selectedIndex = option.index;
     menu.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     menu.dispatchEvent(new Event('change', { bubbles: true }));
-    if (++changed === 2) break;
+    changed++;
   }
-  return empty.length > 0;
+  return true;
 }
 
 // Strings from the page: control characters out, shortened. Anything that isn't a string is empty.
@@ -814,7 +849,12 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
         errors.set(key, record);
         perPhase[record.phase] += 1;
       };
-      page.on('pageerror', (error) => keep(errorRecord(error, phase)));
+      let probingMenu = false;
+      page.on('pageerror', (error) => {
+        const record = errorRecord(error, phase);
+        if (probingMenu) record.message = pageText(`While changing a dropdown: ${record.message}`, MESSAGE_MAX);
+        keep(record);
+      });
       await page.setContent(HOST, { waitUntil: 'load' });
       const frameElement = await page.$('#f');
       const frame = await frameElement.contentFrame();
@@ -824,7 +864,7 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
       // within hangConfirmMs (cut to the deadline): HUNG, with a "Hang" error for the phase; if the deadline left
       // less than minHangConfirmMs to ask, the check is "timed_out".
       let hadLateOrSkipped = false;
-      const step = async (promise) => {
+      const step = async (promise, optional = false) => {
         const t0 = Date.now();
         const r = await settleStep(promise, () => frame.evaluate(() => true), {
           stepTimeoutMs: o.stepTimeoutMs, hangConfirmMs: o.hangConfirmMs, minHangConfirmMs: o.minHangConfirmMs,
@@ -841,7 +881,10 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
         }
         // Too close to the deadline to tell slow from stopped: the check ran out of time ("timed_out", which the
         // backend's guard treats as no answer), never a "Hang" it did not confirm.
-        if (r.outcome === 'unconfirmed') throw new CheckTimeout();
+        if (r.outcome === 'unconfirmed') {
+          if (optional) return SKIPPED;
+          throw new CheckTimeout();
+        }
         if (r.outcome === 'skipped') {
           // When the skipped step ends after all (or fails with its context), for the logs: how long it really took.
           promise.then(() => true, () => false).then((ok) => log.info(
@@ -849,6 +892,12 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
           return SKIPPED;
         }
         return r.value;
+      };
+
+      // Extra diagnostics must never turn an otherwise usable answer into a timeout.
+      const optionalProbe = (fn, arg) => {
+        if (deadlineAt - o.answerReserveMs - Date.now() < o.minHangConfirmMs) return SKIPPED;
+        return step(frame.evaluate(fn, arg).catch(() => null), true);
       };
 
       stage('load');
@@ -921,24 +970,24 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
       arrived = true;
       const mine = await gate.arrive(width, persistent);
       if (signal.aborted) throw new CheckTimeout();
+      const diagnostics = [];
       const result = (fields) => ({
         width, loaded: true, loadMs, pageWidth: last.pageWidth, wide, control: 'none', shot: null,
-        persistentCount: persistent.length, errors: [...errors.values()], ...fields,
+        persistentCount: persistent.length,
+        errors: [
+          ...[...diagnostics, ...errors.values()].filter((e) => e.phase === 'load').slice(0, o.maxErrorsPerPhase),
+          ...[...errors.values()].filter((e) => e.phase === 'control'),
+        ],
+        ...fields,
       });
       // A page that stopped answering: what was measured, and its "Hang" error.
       if (hung) return result({});
 
-      const malformed = await step(frame.evaluate(swallowedTag).catch(() => null));
+      const malformed = await optionalProbe(swallowedTags);
       if (malformed === HUNG) return result({});
-      if (malformed && malformed !== SKIPPED) {
-        const identifier = (s) => typeof s === 'string' && /^[a-z][a-z0-9:_-]{0,39}$/i.test(s);
-        const tag = identifier(malformed.tag) ? `<${malformed.tag}>` : 'an opening tag';
-        const attribute = identifier(malformed.attribute) ? `the ${malformed.attribute} attribute` : 'an attribute';
-        keep(errorRecord({
-          name: 'MarkupError',
-          message: `In ${tag}, ${attribute} swallowed later HTML. Check for a missing closing quote before the tag ends and restore the missing elements.`,
-        }, 'load'));
-      }
+      diagnostics.push(...markupErrors(malformed, html));
+      const emptyMenus = await optionalProbe(checkSelects, 'initial');
+      if (emptyMenus === HUNG) return result({});
 
       stage('screenshot');
       let shot = null;
@@ -976,8 +1025,10 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
         })());
         if (used === HUNG) return result({ shot, control });
       }
-      const emptyMenus = await step(frame.evaluate(checkSelects, 'probe').catch(() => null));
-      if (emptyMenus === HUNG) return result({ shot, control });
+      probingMenu = true;
+      const triedMenus = await optionalProbe(checkSelects, 'probe');
+      probingMenu = false;
+      if (triedMenus === HUNG) return result({ shot, control });
       // Cut to the deadline less the reserve: a page whose steps were slow still answers, instead of "timed_out".
       const now = Date.now();
       const watchUntil = Math.min(now + o.controlWatchMs, deadlineAt - o.answerReserveMs);
@@ -985,12 +1036,12 @@ export function createLayoutChecker(guardedBrowser, { options = {}, log = consol
         log.info(`[CHECK_LAYOUT] control watch cut width=${width} ms=${Math.max(0, watchUntil - now)}`);
       }
       await waitUntil(watchUntil, signal);
-      if (emptyMenus === true && watchUntil - now === o.controlWatchMs) {
-        const stillEmpty = await step(frame.evaluate(checkSelects, 'confirm').catch(() => null));
+      if (emptyMenus === true && triedMenus === true && watchUntil - now === o.controlWatchMs) {
+        const stillEmpty = await optionalProbe(checkSelects, 'confirm');
         if (stillEmpty === true) {
-          keep(errorRecord({
+          diagnostics.push(errorRecord({
             name: 'EmptySelect',
-            message: 'A visible, enabled <select> stayed empty. Check that setup runs, the required DOM nodes exist and the menu gets its options.',
+            message: 'A visible, enabled <select> stayed empty. If choices should be available on load, check initialization and missing DOM nodes. Preserve intentional empty states.',
           }, 'load'));
         }
       }

@@ -426,7 +426,7 @@ describe('layout check (Chromium)', { timeout: 300_000 }, () => {
     for (const width of [390, 1280]) {
       const errors = broken.errors.filter((e) => e.width === width);
       assert.deepEqual(errors.map((e) => e.name), ['MarkupError', 'EmptySelect']);
-      assert.match(errors[0].message, /section.*class.*quote/i);
+      assert.match(errors[0].message, /Replace <section class="panel> with <section class="panel">.*quote/);
       assert.ok(errors.every((e) => e.phase === 'load'));
     }
     const fixed = await checker()({ html: lesson('"') });
@@ -449,13 +449,14 @@ describe('layout check (Chromium)', { timeout: 300_000 }, () => {
     for (const width of [390, 1280]) {
       assert.equal(r.widths[width].control, 'button');
       assert.deepEqual(r.errors.filter((e) => e.width === width).map((e) => [e.phase, e.message]),
-        [['control', 'button ran'], ['control', 'selection failed']]);
+        [['control', 'button ran'], ['control', 'While changing a dropdown: selection failed']]);
     }
   });
 
   test('ignore inactive selects, late choices, dependent menus and literal markup in valid values', async () => {
     const html = page(`<p title='Try > <b id="x">'>Example</p><code>&lt;b class="abc&gt;</code>
       <div hidden><select></select></div><details><summary>More</summary><select></select></details>
+      <select multiple></select><select size="3"></select>
       <fieldset disabled><select></select></fieldset><div inert><select></select></div>
       <section aria-busy="true"><select></select></section>
       <select style="opacity:0" onchange="throw Error()"><option>A</option><option>B</option></select>
@@ -468,6 +469,35 @@ describe('layout check (Chromium)', { timeout: 300_000 }, () => {
     const r = await checker()({ html, widths: [390] });
     assert.equal(r.status, 'ok');
     assert.deepEqual(r.errors, []);
+  });
+
+  test('a swallowed inline assignment and a second broken tag are both reported before repair', async () => {
+    const first = `<section class='box><button onclick='mode=1'>Go</button></section>`;
+    const second = '<div id="outer><span id="inner">Text</span></div>';
+    const check = checker();
+    const both = await check({ html: page(first + second), widths: [390] });
+    const partial = await check({ html: page(second), widths: [390] });
+    assert.deepEqual(both.errors.map((e) => e.name), ['MarkupError', 'MarkupError']);
+    assert.match(both.errors[0].message, /section class='box/);
+    assert.equal(partial.errors[0].fp, both.errors[1].fp);
+  });
+
+  test('a clear button and untried dependent menus do not cause empty-menu warnings', async () => {
+    const select = '<select><option>A</option><option>B</option></select>';
+    const html = page(`<button onclick="document.querySelector('select').replaceChildren()">Start</button>${select}`);
+    const check = checker();
+    assert.deepEqual((await check({ html, widths: [390] })).errors, []);
+    const dependent = page(select.repeat(2) + `<select onchange="throw Error('third control')">
+      <option>A</option><option>B</option></select><select></select>`);
+    assert.deepEqual((await check({ html: dependent, widths: [390] })).errors, []);
+  });
+
+  test('near the deadline optional menu probes yield to existing results', async () => {
+    const html = page(`<script>throw Error('load')</script>
+      <select onchange="for (;;) {}"><option>A</option><option>B</option></select>`);
+    const r = await checker({ deadlineMs: 3500, minHangConfirmMs: 4000 })({ html, widths: [390] });
+    assert.equal(r.status, 'ok');
+    assert.deepEqual(r.errors.map((e) => e.message), ['load']);
   });
 
   test('text cut by its own overflow-hidden box is "cut"', async () => {
