@@ -1,12 +1,13 @@
 import { createApp } from './app.mjs';
 import { closeBrowser } from './screenshot-renderer.mjs';
+import { listenAddress, listenArgs } from './listen-address.mjs';
 
 const app = createApp();
-const port = process.env.PORT || 3002;
+const address = listenAddress();
 
-const server = app.listen(port, () => {
+const server = app.listen(...listenArgs(address), () => {
   // eslint-disable-next-line no-console
-  console.log(`Validator service listening on http://localhost:${port}`);
+  console.log(`Validator service listening on http://localhost:${address.port}`);
 });
 
 // Graceful shutdown

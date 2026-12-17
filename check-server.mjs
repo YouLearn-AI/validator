@@ -2,6 +2,7 @@
 // renderer's image (Dockerfile.video) with its own entry point: Cloud Run `--command node --args check-server.mjs`.
 import { GuardedBrowser } from './guarded-browser.mjs';
 import { createCheckApp, listenWhenReady } from './check-app.mjs';
+import { listenAddress } from './listen-address.mjs';
 import {
   createLayoutChecker, DEFAULT_CHECK_SERVER_CONCURRENCY, parseCheckMaxConcurrency,
 } from './layout-check.mjs';
@@ -27,7 +28,7 @@ const app = createCheckApp({ checkLayout: createLayoutChecker(browser, { options
 // Chromium starts while the instance starts, before the port opens (listenWhenReady says why), so the first
 // request finds it running: the backend sends GET /health when the model starts writing.
 let closing = false;
-const listening = listenWhenReady(app, browser, { port: process.env.PORT || 3002, closing: () => closing });
+const listening = listenWhenReady(app, browser, { ...listenAddress(), closing: () => closing });
 
 const shutdown = async () => {
   closing = true;
