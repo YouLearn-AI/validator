@@ -12,6 +12,7 @@
 // says what the page may request). RENDER_API_KEY: the key the backend sends, always required.
 import { GuardedBrowser } from './guarded-browser.mjs';
 import { listenWhenReady } from './check-app.mjs';
+import { listenAddress } from './listen-address.mjs';
 import { createExportApp } from './export-app.mjs';
 import { WordConverter } from './export-docx.mjs';
 import {
@@ -67,7 +68,7 @@ const app = createExportApp({
 
 let closing = false;
 const listening = listenWhenReady(app, browser, {
-  port: process.env.PORT || 3002, closing: () => closing, tag: 'EXPORT', name: 'Export renderer',
+  ...listenAddress(), closing: () => closing, tag: 'EXPORT', name: 'Export renderer',
 });
 
 const shutdown = async () => {

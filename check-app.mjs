@@ -4,6 +4,7 @@
 // every check is refused.
 
 import express from 'express';
+import { listenArgs } from './listen-address.mjs';
 import { CheckBusy, CheckFailed, parseWidths } from './layout-check.mjs';
 import { renderAuth } from './render-auth.mjs';
 import { errorCode, jsonErrorHandler } from './request-errors.mjs';
@@ -88,9 +89,8 @@ export async function listenWhenReady(app, browser, {
   // Shutting down while Chromium started (SIGTERM): the port never opens.
   if (closing()) return null;
   return new Promise((resolve, reject) => {
-    const where = host === undefined ? [port] : [port, host];
     // Express 5 passes a listen error (a port in use) to this callback.
-    const server = app.listen(...where, (error) => {
+    const server = app.listen(...listenArgs({ port, host }), (error) => {
       if (error) {
         reject(error);
         return;

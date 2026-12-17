@@ -2,6 +2,7 @@
 import { GuardedBrowser } from './guarded-browser.mjs';
 import { createVideoApp } from './video-app.mjs';
 import { createVideoRenderer } from './video-renderer.mjs';
+import { listenAddress, listenArgs } from './listen-address.mjs';
 
 // A Chromium that never gets ready can't be killed from here (Playwright holds it); exiting the process runs
 // Playwright's exit handler, which kills its process group and removes its profile, and Cloud Run starts a
@@ -15,11 +16,11 @@ const browser = new GuardedBrowser({
   },
 });
 const app = createVideoApp({ renderVideo: createVideoRenderer(browser) });
-const port = process.env.PORT || 3002;
+const address = listenAddress();
 
-const server = app.listen(port, () => {
+const server = app.listen(...listenArgs(address), () => {
   // eslint-disable-next-line no-console
-  console.log(`Video renderer listening on http://localhost:${port}`);
+  console.log(`Video renderer listening on http://localhost:${address.port}`);
 });
 
 const shutdown = async () => {
