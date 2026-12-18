@@ -28,7 +28,7 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 
-export const RENDER_KEY_HEADER = 'x-api-key';
+const RENDER_KEY_HEADER = 'x-api-key';
 
 function digest(value) {
   return createHash('sha256').update(String(value), 'utf8').digest();
@@ -46,7 +46,7 @@ function flag(value) {
   return undefined;
 }
 
-export function renderAuthSettings(env = process.env) {
+function renderAuthSettings(env = process.env) {
   return {
     key: env.RENDER_API_KEY || '',
     required: flag(env.RENDER_API_KEY_REQUIRED) === true,

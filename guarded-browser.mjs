@@ -27,7 +27,7 @@ export function browserExecutablePath(env = process.env) {
   return env.CHROMIUM_EXECUTABLE_PATH || undefined;
 }
 
-export const CHROMIUM_ARGS = [
+const CHROMIUM_ARGS = [
   '--disable-dev-shm-usage',
   '--disable-gpu',
   '--disable-quic',
@@ -39,8 +39,8 @@ export const CHROMIUM_ARGS = [
 // (Playwright 1.64.1 runs it with no deadline), so a launch that never gets ready is given up here, and the
 // browser it brings up later is killed the moment it appears. reset() therefore waits at most
 // LAUNCH_TIMEOUT_MS + CONNECT_TIMEOUT_MS for a launch under way.
-export const LAUNCH_TIMEOUT_MS = 10_000;
-export const CONNECT_TIMEOUT_MS = 5_000;
+const LAUNCH_TIMEOUT_MS = 10_000;
+const CONNECT_TIMEOUT_MS = 5_000;
 
 // `promise`, or an error after `ms`; a result that arrives after that is disposed of.
 function watched(promise, ms, what, disposeLate, onExpire = () => {}) {
@@ -55,7 +55,7 @@ function watched(promise, ms, what, disposeLate, onExpire = () => {}) {
   return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
 }
 
-export function sandboxEnabled(env = process.env) {
+function sandboxEnabled(env = process.env) {
   return env.CHROMIUM_SANDBOX !== 'off';
 }
 

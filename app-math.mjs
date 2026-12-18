@@ -59,7 +59,7 @@ const SOURCE_CLOSE = "】";
 export const UNCLOSED = "unclosed";
 export const BLANK_LINE = "blank_line";
 
-export const STRUCTURE_REASONS = {
+const STRUCTURE_REASONS = {
   doubleAsterisk: 'it holds "**"',
   unclosedBegin: "a \\begin{ has no closing }",
   unmatchedEnd: "an \\end does not match the last open \\begin",

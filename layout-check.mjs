@@ -85,7 +85,7 @@ export function parseCheckMaxConcurrency(raw, fallback = DEFAULT_CHECK_SERVER_CO
 }
 
 // Finding types in the order they are sent and numbered: what students notice first.
-export const FINDING_TYPES = Object.freeze(['overlap', 'cut', 'wide', 'covered', 'crossed']);
+const FINDING_TYPES = Object.freeze(['overlap', 'cut', 'wide', 'covered', 'crossed']);
 const TYPE_RANK = new Map(FINDING_TYPES.map((t, i) => [t, i]));
 const MAX_SAMPLE_FINDINGS = 200;
 const TEXT_MAX = 120;

@@ -44,7 +44,7 @@ export function parseMaxConcurrency(raw, fallback = DEFAULT_EXPORT_SERVER_CONCUR
   return parseSharedMaxConcurrency(raw, fallback, { log, tag, max });
 }
 
-export const EXPORT_DEFAULTS = Object.freeze({
+const EXPORT_DEFAULTS = Object.freeze({
   // A4 less the margins below, in CSS pixels (96 per inch): 182 mm wide.
   viewport: Object.freeze({ width: 688, height: 1000 }),
   format: 'A4',
@@ -77,7 +77,7 @@ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 /** The language tag to print in: `language` when it is a tag, else English. */
-export function languageTag(language) {
+function languageTag(language) {
   return typeof language === 'string' && LANGUAGE_TAG.test(language) ? language : 'en';
 }
 
