@@ -378,7 +378,7 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
    * PDF, or a Word file (`format` "docx") of the same parts.
    * @param {object} doc
    * @param {keyof typeof EXPORT_FORMATS} [format]
-   * @returns {Promise<{ file: Buffer, diagrams: number, imagesFailed: number, blocked: number, ms: number, warm: boolean }>}
+   * @returns {Promise<{ file: Buffer, diagrams: number, imagesFailed: number, blocked: number, ms: number }>}
    *   imagesFailed: images the page could not load, plus, in a Word file, pictures left out of it
    * @throws {ExportBusy} another export is running here
    * @throws {ExportTimeout} the deadline passed
@@ -528,7 +528,7 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
       log.info(`[EXPORT] ok format=${format} outputs=${doc.outputs.length} diagrams=${result.diagrams} `
         + `images_failed=${result.imagesFailed} blocked=${blocked} bytes=${result.file.length} warm=${warm} `
         + `cache_hits=${cacheHits} ms=${ms}`);
-      return { ...result, blocked, ms, warm, cacheHits };
+      return { ...result, blocked, ms, cacheHits };
     } catch (error) {
       if (error instanceof ExportTimeout) {
         log.warn(`[EXPORT] timed_out format=${format} stage=${stage} blocked=${blocked} warm=${warm} ms=${Date.now() - t0}`);
