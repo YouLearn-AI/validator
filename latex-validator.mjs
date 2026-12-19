@@ -211,66 +211,6 @@ function findClose(text, start, delimiter) {
   return -1;
 }
 
-function splitAtDelimiters(
-  text,
-  delimiters,
-) {
-  let index;
-  const data = [];
-  const totalLength = text.length;
-
-  const regexLeft = new RegExp(
-    "(" + delimiters.map((x) => escapeRegex(x.left)).join("|") + ")",
-  );
-
-  // Each pass must consume some text; an empty delimiter consumes none.
-  let previousLength = Infinity;
-  while (true) {
-    if (text.length >= previousLength) {
-      throw new LatexScanStalled(totalLength - text.length);
-    }
-    previousLength = text.length;
-    index = text.search(regexLeft);
-    if (index === -1) {
-      break;
-    }
-    if (index > 0) {
-      data.push({
-        type: "text",
-        data: text.slice(0, index),
-      });
-      text = text.slice(index); // now text starts with delimiter
-    }
-    // ... so this always succeeds:
-    const i = delimiters.findIndex((delim) => text.startsWith(delim.left));
-    index = findClose(text, delimiters[i].left.length, delimiters[i]);
-    if (index === -1) {
-      break;
-    }
-    const rawData = text.slice(0, index + delimiters[i].right.length);
-    const amsRegex = /^\\begin{/;
-    const math = amsRegex.test(rawData)
-      ? rawData
-      : text.slice(delimiters[i].left.length, index);
-    data.push({
-      type: "math",
-      data: math,
-      rawData,
-      display: delimiters[i].display,
-    });
-    text = text.slice(index + delimiters[i].right.length);
-  }
-
-  if (text !== "") {
-    data.push({
-      type: "text",
-      data: text,
-    });
-  }
-
-  return data;
-}
-
 function findDelimiterAtPosition(
   text,
   position,
@@ -278,7 +218,7 @@ function findDelimiterAtPosition(
 ) {
   for (const delimiter of delimiters) {
     if (text.slice(position).startsWith(delimiter.left)) {
-      return { delimiter, index: position };
+      return delimiter;
     }
   }
   return null;
@@ -316,13 +256,12 @@ function scanDelimiters(text, delimiters, errors, maxErrors, quoted = text, rege
     position += match;
     
     // Find which delimiter was matched
-    const delimiterInfo = findDelimiterAtPosition(text, position, delimiters);
-    if (!delimiterInfo) {
+    const delimiter = findDelimiterAtPosition(text, position, delimiters);
+    if (!delimiter) {
       position++;
       continue;
     }
 
-    const { delimiter } = delimiterInfo;
     const startPos = position;
     const leftDelimLength = delimiter.left.length;
 
@@ -489,7 +428,7 @@ function validateAsAppsDraw(text) {
     for (const error of proseErrors(text, shown, proseStart, end)) {
       if (errors.length >= limit) return;
       errors.push(error);
-      if (error.type === SHOWN_AS_TEXT) blanked.push([error.position, error.position + error.length]);
+      blanked.push([error.position, error.position + error.length]);
     }
   };
 
@@ -536,7 +475,7 @@ function validateAsAppsDraw(text) {
   errors.sort((a, b) => a.position - b.position);
   const truncated = errors.length > MAX_ERRORS || stoppedEarly;
   return {
-    isValid: errors.length === 0 && !truncated,
+    isValid: errors.length === 0,
     errors: errors.slice(0, MAX_ERRORS),
     truncated,
   };
@@ -571,138 +510,4 @@ export function validateLatex(text, delimiters) {
     errors,
     truncated: errors.length >= MAX_ERRORS && position < text.length,
   };
-}
-
-/**
- * Uses the existing splitAtDelimiters logic to validate LaTeX
- * This approach leverages the same parsing logic used in production
- * @param text The text to validate
- * @param delimiters Optional custom delimiters
- * @returns Validation result
- */
-export function validateLatexUsingSplitter(
-  text,
-  delimiters = defaultDelimiters
-) {
-  const errors = [];
-  
-  try {
-    const chunks = splitAtDelimiters(text, delimiters);
-    let currentPosition = 0;
-    
-    for (const chunk of chunks) {
-      if (chunk.type === "math") {
-        // Validate this LaTeX chunk with KaTeX
-        try {
-          parseKatex(chunk.data, chunk.display);
-        } catch (katexError) {
-          const chunkLength = chunk.rawData?.length || chunk.data.length;
-          errors.push({
-            message: `Invalid LaTeX syntax: ${katexError.message}`,
-            position: currentPosition,
-            length: chunkLength,
-            latex: chunk.rawData || chunk.data,
-            type: "katex_error",
-          });
-        }
-      }
-      
-      // Update position (approximate - not perfect but good enough for most cases)
-      const chunkLength = chunk.rawData?.length || chunk.data.length;
-      currentPosition += chunkLength;
-    }
-    
-  } catch (parseError) {
-    errors.push({
-      message: `Parsing error: ${parseError.message}`,
-      position: 0,
-      length: text.length,
-      latex: text,
-      type: "invalid_syntax",
-    });
-  }
-  
-  return {
-    isValid: errors.length === 0,
-    errors,
-  };
-}
-
-/**
- * Pretty prints validation errors with context
- * @param text The original text
- * @param errors The validation errors
- * @returns Formatted error string
- */
-export function formatValidationErrors(
-  text,
-  errors
-) {
-  if (errors.length === 0) {
-    return "✓ No LaTeX errors found";
-  }
-
-  const lines = text.split("\n");
-  const errorMessages = [`Found ${errors.length} LaTeX error(s):\n`];
-
-  for (const error of errors) {
-    // Find line number and column
-    let currentPos = 0;
-    let lineNum = 0;
-    let columnNum = 0;
-
-    for (let i = 0; i < lines.length; i++) {
-      if (currentPos + lines[i].length >= error.position) {
-        lineNum = i + 1;
-        columnNum = error.position - currentPos + 1;
-        break;
-      }
-      currentPos += lines[i].length + 1; // +1 for newline
-    }
-
-    errorMessages.push(
-      `\n❌ Error at line ${lineNum}, column ${columnNum}:`,
-      `   Type: ${error.type}`,
-      `   Message: ${error.message}`,
-      `   LaTeX: ${error.latex}`,
-    );
-
-    // Show context with error highlighting
-    if (lineNum > 0) {
-      const line = lines[lineNum - 1];
-      const pointer = " ".repeat(columnNum - 1 + 3) + "^".repeat(Math.min(error.length, line.length - columnNum + 1));
-      errorMessages.push(`   ${line}`, pointer);
-    }
-  }
-
-  return errorMessages.join("\n");
-}
-
-/**
- * Simple validation function that returns a boolean
- * @param text The text to validate
- * @param delimiters Optional custom delimiters
- * @returns True if valid, false if invalid
- */
-export function isValidLatex(
-  text,
-  delimiters
-) {
-  return validateLatex(text, delimiters).isValid;
-}
-
-/**
- * Example usage function
- * @param text The text to validate and print results for
- */
-export function checkLatexString(text) {
-  const result = validateLatex(text);
-  
-  if (result.isValid) {
-    console.log("✅ LaTeX formatting is valid!");
-  } else {
-    console.log(formatValidationErrors(text, result.errors));
-  }
-  
-  return result;
 }
