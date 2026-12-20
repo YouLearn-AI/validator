@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node server.mjs",
     "dev": "NODE_ENV=development node server.mjs",
-    "test": "node --test test/",
+    "test": "node --test \"test/*.test.mjs\"",
     "postinstall": "npx playwright install chromium"
   },
   "repository": {
