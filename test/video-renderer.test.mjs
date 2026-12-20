@@ -87,6 +87,12 @@ const PAGES = {
       function tick(t) { c.fillStyle = '#fff'; c.fillRect(0, 0, 1200, 630); c.fillStyle = '#093';
         c.fillRect(((t - t0) / 3) % 1080, 250, 120, 120); requestAnimationFrame(tick); }
       requestAnimationFrame(tick);</script></body>`,
+  // Its first script runs 300 ms after the document starts (behind a script that answers that late), and draws a
+  // black bar 100 px wide for each millisecond the page's clock reads then. Nothing redraws it.
+  '/late-start': `<!doctype html><body style="margin:0;background:#fff"><canvas id="c" width="1200" height="630"></canvas>
+    <script src="/delay?ms=300"></script><script>
+      const c = document.getElementById('c').getContext('2d'); c.fillStyle = '#fff'; c.fillRect(0, 0, 1200, 630);
+      c.fillStyle = '#000'; c.fillRect(0, 0, Math.min(1200, performance.now() * 100), 630);</script></body>`,
   // Draws slowly, as a WebGL scene drawn in software does: each animation frame holds the page for ?draw= ms of
   // real time (a synchronous request the server answers that late; the page's own clocks are the fake ones). The
   // square moves by page time (the frame's timestamp), as three.js pages do. It counts its draws in the title.
@@ -333,6 +339,16 @@ describe('video renderer', { timeout: 300_000 }, () => {
       '-lavfi', 'psnr', '-f', 'null', '-'], { encoding: 'utf8' }).stderr;
     const db = /average:(inf|[0-9.]+)/.exec(psnr)[1];
     assert.ok(db === 'inf' || Number(db) > 40, `frame 0 PSNR ${db} dB`);
+  });
+
+  test('a page\'s clock starts with its document: its first script reads 0 ms, however late it runs', async () => {
+    // No real time reaches the page's clock before its first script: neither the clock's own setup (the round trip
+    // between two clock calls put frame 0 of /auto a frame later, ops I-3752) nor the wait for a late script.
+    const result = await renderer()({ url: url('/late-start') });
+    const file = path.join(tmpDir, 'late-start.jpg');
+    fs.writeFileSync(file, result.frame);
+    const luma = rowsLuma(file, 0, 630);
+    assert.ok(luma > 250, `frame 0 luma ${luma}: the page's clock read about ${(((255 - luma) / 255) * 12).toFixed(1)} ms at its first script`);
   });
 
   test('a clip of pure noise stays far under iMessage\'s 10 MB', async () => {
@@ -725,7 +741,7 @@ describe('video renderer teardown', { timeout: 120_000 }, () => {
       await new Promise((r) => setTimeout(r, stepDelayMs));
     };
     const page = {
-      clock: { install: async () => {}, pauseAt: async () => {}, runFor: step('runFor'), fastForward: step('fastForward') },
+      clock: { pauseAt: async () => {}, runFor: step('runFor'), fastForward: step('fastForward') },
       goto: () => (gotoHangs ? new Promise(() => {}) : Promise.resolve()),
       evaluate: async () => null,
       mouse: { click: async () => {} },
@@ -744,6 +760,7 @@ describe('video renderer teardown', { timeout: 120_000 }, () => {
     const context = {
       newPage: async () => page,
       newCDPSession: async () => ({ send: async () => {} }),
+      addInitScript: async () => ({ dispose: async () => {} }),
       close: () => (closeHangs ? new Promise(() => {}) : Promise.resolve()),
     };
     return {

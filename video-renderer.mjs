@@ -567,14 +567,23 @@ export function createVideoRenderer(guardedBrowser, { ffmpeg = process.env.FFMPE
     const cdp = await context.newCDPSession(page);
     await cdp.send('Animation.enable');
     await cdp.send('Animation.setPlaybackRate', { playbackRate: 0 });
-    // The page's clock is paused before its first script runs, so timers and requestAnimationFrame move only
+    // The page's clock is paused at 0 ms from its document's start, so timers and requestAnimationFrame move only
     // with runFor or fastForward: however long the load takes, frame 0 is the same page time after it.
+    // Playwright 1.64 gives a new document its clock by replaying the clock calls made so far, at the document's
+    // first clock call, and counts the real time between two calls while the clock runs. After install then pauseAt
+    // a page started 1-5 ms on, the calls' round trip; requestAnimationFrame fires on a 16 ms grid of that clock,
+    // so from 4 ms frame 0 was a whole frame later (34 dB against 40, on Chrome 158 and 159 alike, ops I-3752).
+    // So the clock is paused in one call. Until the replay a new document's clock runs on real time (Playwright
+    // issue 43214): a page whose first script came 300 ms late started 300 ms on. So an init script makes the
+    // replay as the document starts, and is removed before the first runFor: a later document (a page that
+    // navigates itself) then replays the pause and the runFor calls together and stays paused, where with the
+    // script still in, the runFor calls replay on their own and resume real time.
     const epoch = o.epochMs ?? Math.floor(Date.now() / 1000) * 1000;
-    await page.clock.install({ time: epoch });
-    // A whole second ahead, so the paused time doesn't depend on how long install took.
-    await page.clock.pauseAt(epoch + 1000);
+    await page.clock.pauseAt(epoch);
+    const startClock = await context.addInitScript(() => { performance.now(); });
     progress.stage = 'navigate';
     await page.goto(url, { waitUntil: 'networkidle', timeout: o.gotoTimeoutMs });
+    await startClock.dispose();
     progress.stage = 'settle';
     await page.evaluate(() => document.fonts && document.fonts.ready);
     scope.check();
