@@ -87,6 +87,26 @@ const PAGES = {
       function tick(t) { c.fillStyle = '#fff'; c.fillRect(0, 0, 1200, 630); c.fillStyle = '#093';
         c.fillRect(((t - t0) / 3) % 1080, 250, 120, 120); requestAnimationFrame(tick); }
       requestAnimationFrame(tick);</script></body>`,
+  // Its first script runs 300 ms after the document starts (behind a script that answers that late), and draws a
+  // black bar 100 px wide for each millisecond the page's clock reads then. Nothing redraws it.
+  '/late-start': `<!doctype html><body style="margin:0;background:#fff"><canvas id="c" width="1200" height="630"></canvas>
+    <script src="/delay?ms=300"></script><script>
+      const c = document.getElementById('c').getContext('2d'); c.fillStyle = '#fff'; c.fillRect(0, 0, 1200, 630);
+      c.fillStyle = '#000'; c.fillRect(0, 0, Math.min(1200, performance.now() * 100), 630);</script></body>`,
+  // Documents made after load, at 1520 ms of page time (in the first step after frame 0): an iframe the page adds,
+  // and the next document of an iframe that navigates itself. (A main frame that navigates while it is filmed fails
+  // the render: the renderer's next page.evaluate finds no context, ops I-3752.) /late-report reads its clock first
+  // in a script 300 ms late and reports Date.now() - performance.now(), which is the clock's epoch unless real time
+  // moved the clock before its replay.
+  '/later-docs': `<!doctype html><body style="margin:0;background:#fff"><iframe src="/frame-nav"></iframe><script>
+      setTimeout(() => { const f = document.createElement('iframe'); f.src = '/late-report?which=iframe';
+        document.body.append(f); }, 1520);</script></body>`,
+  '/frame-nav': `<!doctype html><body><script>
+      setTimeout(() => { location.href = '/late-report?which=nav'; }, 1520);</script></body>`,
+  '/late-report': `<!doctype html><body style="margin:0;background:#fff">
+    <script src="/delay?ms=300"></script><script>
+      const which = new URLSearchParams(location.search).get('which');
+      fetch('/report?which=' + which + '&p=' + performance.now() + '&d=' + Date.now());</script></body>`,
   // Draws slowly, as a WebGL scene drawn in software does: each animation frame holds the page for ?draw= ms of
   // real time (a synchronous request the server answers that late; the page's own clocks are the fake ones). The
   // square moves by page time (the frame's timestamp), as three.js pages do. It counts its draws in the title.
@@ -223,6 +243,7 @@ describe('video renderer', { timeout: 300_000 }, () => {
   let secret;
   let secretPort;
   const secretHits = [];
+  const reports = [];
   let browser;
   let tmpDir;
   const servers = [];
@@ -247,6 +268,10 @@ describe('video renderer', { timeout: 300_000 }, () => {
       <button onclick="document.body.style.background='#f00'">Start</button></body>`;
     origin = http.createServer((req, res) => {
       if (req.url.startsWith('/stall')) return; // never answers: the navigation times out
+      if (req.url.startsWith('/report')) {
+        reports.push(Object.fromEntries(new URL(req.url, 'http://x').searchParams));
+        return res.writeHead(204).end();
+      }
       if (req.url.startsWith('/delay')) {
         const ms = Number(new URL(req.url, 'http://x').searchParams.get('ms'));
         return setTimeout(() => res.writeHead(200, { 'content-type': 'text/plain' }).end('ok'), ms);
@@ -269,6 +294,25 @@ describe('video renderer', { timeout: 300_000 }, () => {
   });
 
   const renderer = (options = {}) => createVideoRenderer(browser, { checkOptions: { lookup }, options, log: silent });
+  // The browser for a page slow to film: each screenshot first waits `ms` of real time, as a page whose draws or
+  // screenshots are slow makes it wait, so the renderer makes no clock call for that long.
+  const slowToFilm = (ms) => ({
+    async newContext(layout) {
+      const context = await browser.newContext(layout);
+      const newPage = context.newPage.bind(context);
+      context.newPage = async () => {
+        const page = await newPage();
+        const screenshot = page.screenshot.bind(page);
+        page.screenshot = async (options) => {
+          await new Promise((resolve) => setTimeout(resolve, ms));
+          return screenshot(options);
+        };
+        return page;
+      };
+      return context;
+    },
+    reset: () => browser.reset(),
+  });
 
   test('a page that moves after a click gives a 4 s H.264 loop that iMessage can play', async () => {
     const result = await renderer()({ url: url('/moving') });
@@ -333,6 +377,34 @@ describe('video renderer', { timeout: 300_000 }, () => {
       '-lavfi', 'psnr', '-f', 'null', '-'], { encoding: 'utf8' }).stderr;
     const db = /average:(inf|[0-9.]+)/.exec(psnr)[1];
     assert.ok(db === 'inf' || Number(db) > 40, `frame 0 PSNR ${db} dB`);
+  });
+
+  test('a page\'s clock starts with its document: its first script reads 0 ms, however late it runs', async () => {
+    // No real time reaches the page's clock before its first script: neither the clock's own setup (the round trip
+    // between two clock calls put frame 0 of /auto a frame later, ops I-3752) nor the wait for a late script.
+    const result = await renderer()({ url: url('/late-start') });
+    const file = path.join(tmpDir, 'late-start.jpg');
+    fs.writeFileSync(file, result.frame);
+    const luma = rowsLuma(file, 0, 630);
+    assert.ok(luma > 250, `frame 0 luma ${luma}: the page's clock read about ${(((255 - luma) / 255) * 12).toFixed(1)} ms at its first script`);
+  });
+
+  test('a document made after load starts at the page time it is made at, however late its first clock call', async () => {
+    // An iframe the page adds, and the page an iframe navigates to: each reads its clock first 300 ms after it
+    // starts, and the renderer's next step waits for a 300 ms screenshot. Real time that reached the clock before its
+    // replay shows as an epoch that far back (it moved on every 100 ms, ops I-3752). A 3 s capture window ends the
+    // render as too slow at its third frame, about 650 ms after the documents start.
+    const epochMs = Math.floor(Date.now() / 1000) * 1000;
+    reports.length = 0;
+    const render = createVideoRenderer(slowToFilm(300), {
+      checkOptions: { lookup }, options: { epochMs, deadlineMs: 10_000, reserveMs: 7000 }, log: silent,
+    });
+    await render({ url: url('/later-docs') });
+    const lost = Object.fromEntries(['iframe', 'nav'].map((which) => {
+      const report = reports.find((r) => r.which === which);
+      return [which, report ? epochMs - (Number(report.d) - Number(report.p)) : 'no clock read while filmed'];
+    }));
+    assert.deepEqual(lost, { iframe: 0, nav: 0 }, `ms the document made after load started on: ${JSON.stringify(lost)}`);
   });
 
   test('a clip of pure noise stays far under iMessage\'s 10 MB', async () => {
@@ -725,7 +797,7 @@ describe('video renderer teardown', { timeout: 120_000 }, () => {
       await new Promise((r) => setTimeout(r, stepDelayMs));
     };
     const page = {
-      clock: { install: async () => {}, pauseAt: async () => {}, runFor: step('runFor'), fastForward: step('fastForward') },
+      clock: { pauseAt: async () => {}, runFor: step('runFor'), fastForward: step('fastForward') },
       goto: () => (gotoHangs ? new Promise(() => {}) : Promise.resolve()),
       evaluate: async () => null,
       mouse: { click: async () => {} },
@@ -744,6 +816,7 @@ describe('video renderer teardown', { timeout: 120_000 }, () => {
     const context = {
       newPage: async () => page,
       newCDPSession: async () => ({ send: async () => {} }),
+      addInitScript: async () => ({ dispose: async () => {} }),
       close: () => (closeHangs ? new Promise(() => {}) : Promise.resolve()),
     };
     return {

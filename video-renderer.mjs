@@ -567,12 +567,29 @@ export function createVideoRenderer(guardedBrowser, { ffmpeg = process.env.FFMPE
     const cdp = await context.newCDPSession(page);
     await cdp.send('Animation.enable');
     await cdp.send('Animation.setPlaybackRate', { playbackRate: 0 });
-    // The page's clock is paused before its first script runs, so timers and requestAnimationFrame move only
-    // with runFor or fastForward: however long the load takes, frame 0 is the same page time after it.
+    // The page's clock is paused at 0 ms from its document's start, so timers and requestAnimationFrame move only
+    // with runFor or fastForward: however long the load takes, frame 0 is the same page time after it. A document
+    // made later (a page the page navigates to, an iframe it adds) starts at the page time it is made at.
+    // Playwright 1.64 gives each new document its clock by replaying the clock calls made so far, at the document's
+    // first clock call. Before that its clock runs on real time, moved on every 100 ms (Playwright issue 43214), and
+    // the replay counts the real time between two calls while the clock runs. So the clock is paused in one call:
+    // after install then pauseAt a page started 1-5 ms on, the calls' round trip, and from 4 ms frame 0 was a whole
+    // 16 ms animation frame later (34 dB against 40, on Chrome 158 and 159 alike, ops I-3752). And every document
+    // makes its first clock call itself, in a task its init scripts post: init scripts all run before any task, in
+    // an order Playwright leaves undefined, so the whole log replays at once and stays paused, before the clock's
+    // first 100 ms. Without it, a page whose first script came 300 ms late started 300 ms on; so did a document made
+    // after load, when the renderer's next step and screenshot took over 100 ms. A message, not a timer: the clock
+    // fakes the timers.
     const epoch = o.epochMs ?? Math.floor(Date.now() / 1000) * 1000;
-    await page.clock.install({ time: epoch });
-    // A whole second ahead, so the paused time doesn't depend on how long install took.
-    await page.clock.pauseAt(epoch + 1000);
+    await context.addInitScript(() => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => {
+        channel.port1.close();
+        performance.now();
+      };
+      channel.port2.postMessage(null);
+    });
+    await page.clock.pauseAt(epoch);
     progress.stage = 'navigate';
     await page.goto(url, { waitUntil: 'networkidle', timeout: o.gotoTimeoutMs });
     progress.stage = 'settle';
