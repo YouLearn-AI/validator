@@ -13,7 +13,7 @@
 import { GuardedBrowser } from './guarded-browser.mjs';
 import { listenWhenReady } from './check-app.mjs';
 import { listenAddress } from './listen-address.mjs';
-import { createExportApp } from './export-app.mjs';
+import { createExportApp, UNREACHABLE_EXPORTS_BEFORE_RESTART } from './export-app.mjs';
 import { WordConverter } from './export-docx.mjs';
 import {
   createExportRenderer, DEFAULT_EXPORT_SERVER_CONCURRENCY, ExportFailed, exportGuardOptions, parseMaxConcurrency,
@@ -58,12 +58,20 @@ const maxConcurrency = parseMaxConcurrency(
   { tag: 'EXPORT' },
 );
 const word = new WordConverter({ maxIdleWorkers: maxConcurrency });
+// An instance that cannot reach the print page fails every export it gets while a fresh one works (ops I-3811):
+// it takes no new export, and once the ones still running have answered, it exits and Cloud Run starts another.
 const app = createExportApp({
   render: origin?.reachable
     ? createExportRenderer(browser, { printUrl, word, options: { maxConcurrency } })
     : async () => {
       throw new ExportFailed('config', 'unconfigured');
     },
+  restart: ({ running }) => {
+    // eslint-disable-next-line no-console
+    console.error('[EXPORT] restarting the instance: the print page was unreachable for '
+      + `${UNREACHABLE_EXPORTS_BEFORE_RESTART} export(s) in a row; still running=${running}`);
+    process.exit(1);
+  },
 });
 
 let closing = false;

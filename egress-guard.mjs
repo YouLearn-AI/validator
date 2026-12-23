@@ -27,6 +27,14 @@
 // line names the host only, never the URL, whose query can carry tokens. With
 // logHosts false (the layout checker, whose pages are model-written HTML that
 // can put its text in a hostname) the host is left out too: host=-.
+//
+// The service's own origins (`trusted` and `strictTls`: configuration, never a
+// page's text) also get one line per failed leg of the way there (ops I-3811):
+// [EGRESS_LEG_FAILED] leg=<dns|connect|tls> code=<code> origin=<host:port>
+// address=<addresses> ms=<leg's ms>. A refused or failed connection is answered
+// with its leg in the x-egress-failed header, so a client of the proxy (the
+// export renderer's route.fetch) can tell "the guard could not get there" from
+// an answer of the origin.
 
 import dns from 'node:dns/promises';
 import http from 'node:http';
@@ -61,7 +69,17 @@ const RANGE_REASONS = {
 
 const PROXY_SOCKET_IDLE_MS = 60_000;
 const HTTPS_PORT = 443;
+// The limits of each leg before a byte reaches the client. Node's lookup has none of its own, and a strict-TLS
+// origin (the export service's print page) that sends no ServerHello would otherwise hold its tunnel open until
+// PROXY_SOCKET_IDLE_MS, past the renderer's 30 s page load (ops I-3811). The lookup's limit leaves room for one
+// resolver retry (glibc waits 5 s per try); the three add up to that page load at most.
+const PROXY_LOOKUP_TIMEOUT_MS = 10_000;
 const PROXY_CONNECT_TIMEOUT_MS = 15_000;
+const STRICT_TLS_HELLO_TIMEOUT_MS = 5_000;
+// The header on the proxy's own failure answers: the leg that failed (dns, connect).
+export const EGRESS_FAILED_HEADER = 'x-egress-failed';
+// An alert record: a 5-byte record header, then the alert's level and description.
+const TLS_ALERT_DESCRIPTION_OFFSET = 6;
 const HOP_BY_HOP = ['connection', 'keep-alive', 'proxy-connection', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
 
 export class UrlRefused extends Error {
@@ -79,6 +97,48 @@ export class DnsUnavailable extends Error {
     this.name = 'DnsUnavailable';
     this.cause = cause;
   }
+}
+
+class LegTimeout extends Error {
+  constructor(leg) {
+    super(`${leg} timed out`);
+    this.name = 'LegTimeout';
+  }
+}
+
+const SYSTEM_CODE = /^[A-Z][A-Z0-9_]*$/;
+
+/** A failed leg's code: a refusal's reason, "timeout", or the system code (ECONNREFUSED, EAI_AGAIN); never a message. */
+function legCode(error) {
+  if (error instanceof UrlRefused) return error.reason;
+  const source = error instanceof DnsUnavailable ? error.cause : error;
+  if (source instanceof LegTimeout) return 'timeout';
+  return SYSTEM_CODE.test(String(source?.code ?? '')) ? source.code : 'error';
+}
+
+/**
+ * One leg of the way to an upstream failed: dns (the lookup and the address check) or connect (TCP, and the check
+ * of the address it reached). `cause` is the UrlRefused, DnsUnavailable or socket error; `address` the addresses
+ * tried ("-" before any); `ms` the leg's own time.
+ */
+class LegFailed extends Error {
+  constructor(leg, cause, address, ms) {
+    super(`The ${leg} leg failed`, { cause });
+    this.name = 'LegFailed';
+    this.leg = leg;
+    this.code = legCode(cause);
+    this.address = address;
+    this.ms = ms;
+  }
+}
+
+// `promise`, or the error `timeoutError()` makes after `ms`.
+function withinLeg(promise, ms, timeoutError) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError()), ms); }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 function refuse(reason, host, log, logHost = true) {
@@ -213,37 +273,44 @@ function strictOriginKey(host, port) {
 // Connect to one of the checked addresses (Node tries each in turn, both
 // families, as Chromium would), then check the address the socket reached
 // before any byte is sent. A trusted origin (trustedOriginKeys) is connected
-// as named, with no check.
-async function connectChecked(host, port, { lookup, connect, log, logHosts, trusted }) {
+// as named, with no check. Every failure is a LegFailed naming its leg.
+async function connectChecked(host, port, {
+  lookup, connect, log, logHosts, trusted, lookupTimeoutMs, connectTimeoutMs,
+}) {
   const bare = net.isIP(host) ? host : host.replace(/^\[|\]$/g, '');
   const isTrusted = trusted.has(originKey(host, port));
+  let addresses = [bare];
+  if (!isTrusted) {
+    const lookupStarted = Date.now();
+    try {
+      addresses = await withinLeg(
+        publicAddresses(host, { lookup, log, logHosts }),
+        lookupTimeoutMs,
+        () => new DnsUnavailable(bare, new LegTimeout('dns')),
+      );
+    } catch (error) {
+      throw new LegFailed('dns', error, '-', Date.now() - lookupStarted);
+    }
+  }
+  const tried = addresses.join(',');
+  const connectStarted = Date.now();
   const socket = isTrusted
     ? connect({ host: bare, port, autoSelectFamily: true })
-    : connect({
-      host: bare,
-      port,
-      lookup: pinnedLookup(await publicAddresses(host, { lookup, log, logHosts })),
-      autoSelectFamily: true,
-    });
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      socket.destroy();
-      reject(new Error(`Connect to ${host} timed out`));
-    }, PROXY_CONNECT_TIMEOUT_MS);
-    socket.once('connect', () => {
-      clearTimeout(timer);
-      resolve();
-    });
-    socket.once('error', (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-  });
+    : connect({ host: bare, port, lookup: pinnedLookup(addresses), autoSelectFamily: true });
+  try {
+    await withinLeg(new Promise((resolve, reject) => {
+      socket.once('connect', resolve);
+      socket.once('error', reject);
+    }), connectTimeoutMs, () => new LegTimeout('connect'));
+  } catch (error) {
+    socket.destroy();
+    throw new LegFailed('connect', error, tried, Date.now() - connectStarted);
+  }
   const peer = socket.remoteAddress;
   const reason = isTrusted ? null : (peer === undefined ? 'no_peer' : addressRefusal(peer));
   if (reason) {
     socket.destroy();
-    throw refuse(reason, host, log, logHosts);
+    throw new LegFailed('connect', refuse(reason, host, log, logHosts), peer ?? tried, Date.now() - connectStarted);
   }
   socket.setTimeout(PROXY_SOCKET_IDLE_MS, () => socket.destroy());
   return socket;
@@ -261,44 +328,58 @@ function parseConnectTarget(target) {
   return { host, port };
 }
 
+const isRefusal = (error) => error instanceof UrlRefused || error?.cause instanceof UrlRefused;
+
 function statusFor(error) {
-  return error instanceof UrlRefused ? 403 : 502;
+  return isRefusal(error) ? 403 : 502;
 }
 
 // Gates upstream -> client bytes on a strict-TLS CONNECT tunnel until a real
 // TLS 1.3 (and optionally X25519MLKEM768) ServerHello is verified, then pipes.
-function pipeStrictTlsUpstream(upstream, clientSocket, { requirePq, onRefuse }) {
+// onRefuse(reason): the hello broke the policy. onLegFailed(code): the tls leg
+// failed, that way or another (no hello in helloTimeoutMs, the upstream closed,
+// reset or sent an alert before one).
+function pipeStrictTlsUpstream(upstream, clientSocket, {
+  requirePq, helloTimeoutMs, onRefuse, onLegFailed,
+}) {
   let buffered = Buffer.alloc(0);
   let seenHrr = false;
   let allowCcs = false;
   let settled = false;
 
   const cleanup = () => {
+    clearTimeout(helloTimer);
     upstream.off('data', onData);
     upstream.off('end', onEnd);
+    upstream.off('error', onError);
     upstream.off('close', onClose);
+  };
+
+  const end = (code) => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    onLegFailed(code);
+    upstream.destroy();
+    clientSocket.destroy();
   };
 
   const fail = (reason) => {
     if (settled) return;
-    settled = true;
-    cleanup();
     onRefuse(reason);
-    upstream.destroy();
-    clientSocket.destroy();
+    end(reason);
   };
+
+  const helloTimer = setTimeout(() => end('timeout'), helloTimeoutMs);
 
   const onClose = () => {
     settled = true;
     cleanup();
   };
 
-  const onEnd = () => {
-    if (settled) return;
-    settled = true;
-    cleanup();
-    clientSocket.destroy();
-  };
+  const onEnd = () => end('closed');
+
+  const onError = (error) => end(legCode(error));
 
   const onData = (chunk) => {
     if (settled) return;
@@ -317,6 +398,8 @@ function pipeStrictTlsUpstream(upstream, clientSocket, { requirePq, onRefuse }) 
       if (result.status === 'alert') {
         settled = true;
         cleanup();
+        // The alert's description byte (RFC 8446 section 6): 40 handshake_failure, 70 protocol_version, ...
+        onLegFailed(`alert_${buffered[TLS_ALERT_DESCRIPTION_OFFSET] ?? 'short'}`);
         if (!clientSocket.destroyed) clientSocket.end(buffered.subarray(0, result.bytesConsumed));
         upstream.destroy();
         return;
@@ -361,6 +444,7 @@ function pipeStrictTlsUpstream(upstream, clientSocket, { requirePq, onRefuse }) 
 
   upstream.on('data', onData);
   upstream.once('end', onEnd);
+  upstream.once('error', onError);
   upstream.once('close', onClose);
 }
 
@@ -377,6 +461,8 @@ function pipeStrictTlsUpstream(upstream, clientSocket, { requirePq, onRefuse }) 
  * `strictTls`: exact internal origins (host + port) whose CONNECT tunnels must
  * negotiate TLS 1.3 (and X25519MLKEM768 when `requirePq` is true); other hosts
  * are piped unchanged so arbitrary external URLs keep compatibility.
+ * `lookupTimeoutMs`, `connectTimeoutMs`, `helloTimeoutMs`: each leg's limit
+ * (tests pass shorter ones).
  * @returns {Promise<{ server: http.Server, url: string, port: number, refusals: () => number, close: () => Promise<void> }>}
  */
 export async function startEgressProxy({
@@ -388,15 +474,35 @@ export async function startEgressProxy({
   httpsOnly = false,
   strictTls = [],
   requirePq = true,
+  lookupTimeoutMs = PROXY_LOOKUP_TIMEOUT_MS,
+  connectTimeoutMs = PROXY_CONNECT_TIMEOUT_MS,
+  helloTimeoutMs = STRICT_TLS_HELLO_TIMEOUT_MS,
 } = {}) {
-  const deps = { lookup, connect, log, logHosts, trusted: trustedOriginKeys(trusted) };
+  const deps = {
+    lookup, connect, log, logHosts, trusted: trustedOriginKeys(trusted), lookupTimeoutMs, connectTimeoutMs,
+  };
   const strictTlsKeys = new Set([...strictTls].map(({ host, port }) => strictOriginKey(host, port)));
   const isTrusted = (host, port) => deps.trusted.has(originKey(host, port));
   const isStrictTls = (host, port) => strictTlsKeys.has(strictOriginKey(host, port));
   let refusals = 0;
   const counted = (error) => {
-    if (error instanceof UrlRefused) refusals += 1;
+    if (isRefusal(error)) refusals += 1;
     return error;
+  };
+  // One line per failed leg to one of the service's own origins, which its configuration names: never a host a
+  // page asked for.
+  const legFailed = (host, port, { leg, code, address, ms }) => {
+    if (!isTrusted(host, port) && !isStrictTls(host, port)) return;
+    log.warn(`[EGRESS_LEG_FAILED] leg=${leg} code=${code} origin=${strictOriginKey(host, port)} address=${address} `
+      + `ms=${ms}`);
+  };
+  // connectChecked's failure, counted and logged; anything but a LegFailed is the proxy's own fault and goes on to
+  // the request's catch-all (a 502, or the tunnel closed).
+  const connectFailed = (host, port, error) => {
+    if (!(error instanceof LegFailed)) throw error;
+    counted(error);
+    legFailed(host, port, error);
+    return statusFor(error);
   };
 
   const server = http.createServer((req, res) => {
@@ -428,8 +534,7 @@ export async function startEgressProxy({
     try {
       upstreamSocket = await connectChecked(target.hostname, port, deps);
     } catch (error) {
-      counted(error);
-      if (!res.headersSent) res.writeHead(statusFor(error)).end();
+      res.writeHead(connectFailed(target.hostname, port, error), { [EGRESS_FAILED_HEADER]: error.leg }).end();
       return;
     }
     const headers = { ...req.headers };
@@ -493,9 +598,9 @@ export async function startEgressProxy({
     try {
       upstream = await connectChecked(target.host, target.port, deps);
     } catch (error) {
-      counted(error);
-      const status = statusFor(error);
-      clientSocket.end(`HTTP/1.1 ${status} ${status === 403 ? 'Forbidden' : 'Bad Gateway'}\r\n\r\n`);
+      const status = connectFailed(target.host, target.port, error);
+      clientSocket.end(`HTTP/1.1 ${status} ${status === 403 ? 'Forbidden' : 'Bad Gateway'}\r\n`
+        + `${EGRESS_FAILED_HEADER}: ${error.leg}\r\n\r\n`);
       return;
     }
     upstream.on('error', () => clientSocket.destroy());
@@ -505,9 +610,15 @@ export async function startEgressProxy({
     clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
     if (head && head.length) upstream.write(head);
     if (isStrictTls(target.host, target.port)) {
+      const address = upstream.remoteAddress ?? '-';
+      const helloStarted = Date.now();
       pipeStrictTlsUpstream(upstream, clientSocket, {
         requirePq,
+        helloTimeoutMs,
         onRefuse: (reason) => counted(refuse(reason, target.host, log, logHosts)),
+        onLegFailed: (code) => legFailed(target.host, target.port, {
+          leg: 'tls', code, address, ms: Date.now() - helloStarted,
+        }),
       });
     } else {
       upstream.pipe(clientSocket);
