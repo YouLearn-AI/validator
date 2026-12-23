@@ -22,9 +22,11 @@
 //
 // A print page this instance cannot get fails the render at once, not after the page load's 30 s (ops I-3811): the
 // guard could not get there (its answer names the leg in EGRESS_FAILED_HEADER, and it logs that leg), the
-// connection broke under the request, or no answer came before the load's limit: code unreachable, on which the
-// instance restarts (export-app.mjs). An answer that is not 200: code page_status. The renderer logs the legs the
-// guard cannot see: [EXPORT_LEG_FAILED] leg=http code=<timeout|failed|status_N> origin=<host:port> ms=<n>.
+// connection broke under the request, or no answer came before the load's limit: code unreachable. An answer of 403
+// or 429, an edge in front of the web app refusing this instance: code page_refused. On either, the instance
+// restarts (export-app.mjs). Any other answer that is not 200: code page_status. The renderer logs the legs the
+// guard cannot see: [EXPORT_LEG_FAILED] leg=http code=<timeout|failed|status_N> origin=<host:port> ms=<n>, and after
+// an answer's status, the headers that name the edge that sent it and its body's length (edgeFields).
 
 import {
   createConcurrencyGate, DEFAULT_SERVER_CONCURRENCY, MAX_SERVER_CONCURRENCY,
@@ -172,7 +174,20 @@ export class ExportFailed extends Error {
 
 // The codes of a print page that did not load (the renderer's header comment).
 export const PRINT_PAGE_UNREACHABLE = 'unreachable';
+export const PRINT_PAGE_REFUSED = 'page_refused';
 export const PRINT_PAGE_STATUS = 'page_status';
+// The codes on which this instance cannot get the print page while a fresh one can: it restarts (export-app.mjs).
+export const PRINT_PAGE_OUT_OF_REACH = Object.freeze([PRINT_PAGE_UNREACHABLE, PRINT_PAGE_REFUSED]);
+// The print page's statuses that are an edge in front of the web app refusing this instance (ops I-3811): 403, which
+// one instance got on 5 exports in a row while the web app logged none of them and a new instance printed, and 429,
+// the edge's rate answer.
+const REFUSED_STATUSES = new Set([403, 429]);
+// The response headers that name the edge that answered the print page and what it did. Each value loses every
+// character EDGE_VALUE_DROPPED matches and is cut to EDGE_VALUE_MAX; no other header (a cookie), and of the body
+// only its length.
+const EDGE_HEADERS = Object.freeze(['server', 'x-vercel-id', 'x-vercel-mitigated', 'x-vercel-cache', 'content-type']);
+const EDGE_VALUE_DROPPED = /[^A-Za-z0-9:._-]/g;
+const EDGE_VALUE_MAX = 64;
 
 export class ExportTimeout extends Error {
   constructor(ms) {
@@ -213,6 +228,15 @@ function headerValue(headers, name) {
     if (k.toLowerCase() === target) return v;
   }
   return undefined;
+}
+
+/** The leg line's words for an answer of the print page: each EDGE_HEADERS value (- when absent) and the body's bytes. */
+function edgeFields(headers, bodyBytes) {
+  const named = EDGE_HEADERS.map((name) => {
+    const value = String(headerValue(headers, name) ?? '').replace(EDGE_VALUE_DROPPED, '').slice(0, EDGE_VALUE_MAX);
+    return `${name}=${value || '-'}`;
+  });
+  return [...named, `body_bytes=${bodyBytes}`].join(' ');
 }
 
 /**
@@ -418,11 +442,14 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
     // The print page's own request: when its fetch started (null when none is out), and the code it failed with.
     let printPageFetchStarted = null;
     let printPageFailure = null;
-    // legCode: the http leg's code for the line, or null when the guard logged the leg that failed.
-    const printPageFailed = (code, legCode, started) => {
+    // legCode: the http leg's code for the line, or null when the guard logged the leg that failed. answer: the
+    // print page's answer as edgeFields, when one came.
+    const printPageFailed = (code, legCode, started, answer = '') => {
       if (printPageFailure) return;
       printPageFailure = code;
-      if (legCode) log.warn(`[EXPORT_LEG_FAILED] leg=http code=${legCode} origin=${printLeg} ms=${Date.now() - started}`);
+      if (!legCode) return;
+      const line = `[EXPORT_LEG_FAILED] leg=http code=${legCode} origin=${printLeg} ms=${Date.now() - started}`;
+      log.warn(answer ? `${line} ${answer}` : line);
     };
     // Set when the render ends (the deadline included): a context that opens after that is closed at once, and a
     // Word conversion that has not started never starts.
@@ -506,7 +533,10 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
             return route.abort('blockedbyclient').catch(() => {});
           }
           if (isPrintPage && status !== 200) {
-            printPageFailed(PRINT_PAGE_STATUS, `status_${status}`, fetchStarted);
+            // A body that can no longer be read (the render ended under it) is logged as -.
+            const bodyBytes = await response.body().then((body) => body.length, () => '-');
+            const code = REFUSED_STATUSES.has(status) ? PRINT_PAGE_REFUSED : PRINT_PAGE_STATUS;
+            printPageFailed(code, `status_${status}`, fetchStarted, edgeFields(response.headers(), bodyBytes));
             return route.abort('failed').catch(() => {});
           }
 
