@@ -322,7 +322,7 @@ describe('export app', () => {
     return seen;
   }
 
-  test('an export that cannot reach the print page answers 500 unreachable, then the instance restarts', async () => {
+  test('an export that cannot reach the print page answers 500 unreachable, then the instance restarts', { timeout: 5_000 }, async () => {
     const app = await restartingApp(['unreachable'], undefined);
     try {
       const answer = await post({ document: DOC }, { 'x-api-key': KEY }, 'pdf', app.port);
@@ -335,7 +335,7 @@ describe('export app', () => {
     }
   });
 
-  test('the restart counts unreachable exports in a row: any export that ran in between starts the count again', async () => {
+  test('the restart counts unreachable exports in a row: any export that ran in between starts the count again', { timeout: 5_000 }, async () => {
     const app = await restartingApp(['unreachable', 'ok', 'unreachable', 'failed', 'unreachable', 'busy', 'unreachable'], 2);
     try {
       const statuses = [];
