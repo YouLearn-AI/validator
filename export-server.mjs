@@ -59,17 +59,17 @@ const maxConcurrency = parseMaxConcurrency(
 );
 const word = new WordConverter({ maxIdleWorkers: maxConcurrency });
 // An instance that cannot reach the print page fails every export it gets while a fresh one works (ops I-3811):
-// once it has answered, it exits and Cloud Run starts another.
+// it takes no new export, and once the ones still running have answered, it exits and Cloud Run starts another.
 const app = createExportApp({
   render: origin?.reachable
     ? createExportRenderer(browser, { printUrl, word, options: { maxConcurrency } })
     : async () => {
       throw new ExportFailed('config', 'unconfigured');
     },
-  restart: () => {
+  restart: ({ running }) => {
     // eslint-disable-next-line no-console
     console.error('[EXPORT] restarting the instance: the print page was unreachable for '
-      + `${UNREACHABLE_EXPORTS_BEFORE_RESTART} export(s) in a row`);
+      + `${UNREACHABLE_EXPORTS_BEFORE_RESTART} export(s) in a row; still running=${running}`);
     process.exit(1);
   },
 });

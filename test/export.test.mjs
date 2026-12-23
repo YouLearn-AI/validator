@@ -296,58 +296,150 @@ describe('export app', () => {
     assert.deepEqual(failed.body, { success: false, error: 'Export failed', stage: 'draw', code: 'page_failed' });
   });
 
-  // An app whose renders end as `outcomes` say, in turn, and that counts its restarts (ops I-3811). `limit`
-  // undefined: the app's own.
-  async function restartingApp(outcomes, limit) {
+  // An app whose renders end as `outcomes` say, in turn (ops I-3811): 'ok', 'busy', 'unreachable', 'failed', or a
+  // function called when the render starts that returns one of those or a promise of one. It records each restart
+  // with the answers finished by then. `options`: the app's unreachableLimit and drainLimitMs.
+  async function restartingApp(outcomes, options = {}) {
     const { log } = collectingLog();
     let restarted;
-    const seen = { restarts: 0, restarted: new Promise((resolve) => { restarted = resolve; }) };
+    const seen = { rendered: 0, finished: 0, restarts: [], restarted: new Promise((resolve) => { restarted = resolve; }) };
     seen.server = http.createServer(createExportApp({
       key: KEY,
       log,
-      unreachableLimit: limit,
-      restart: () => {
-        seen.restarts += 1;
+      ...options,
+      restart: (state) => {
+        seen.restarts.push({ ...state, finished: seen.finished });
         restarted();
       },
       render: async () => {
-        const outcome = outcomes.shift();
+        seen.rendered += 1;
+        const next = outcomes.shift();
+        const outcome = await (typeof next === 'function' ? next() : next);
         if (outcome === 'busy') throw new ExportBusy();
         if (outcome === 'unreachable') throw new ExportFailed('load', 'unreachable');
         if (outcome === 'failed') throw new ExportFailed('draw', 'page_failed');
         return { file: Buffer.from('%PDF-1.7 test'), diagrams: 0, imagesFailed: 0, blocked: 0, ms: 5 };
       },
     }));
+    seen.server.on('request', (_req, res) => res.once('finish', () => { seen.finished += 1; }));
     seen.port = await listen(seen.server);
+    seen.post = (signal) => fetch(`http://127.0.0.1:${seen.port}/render-pdf`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': KEY },
+      body: JSON.stringify({ document: DOC }),
+      signal,
+    });
+    seen.close = () => {
+      seen.server.closeAllConnections();
+      seen.server.close();
+    };
     return seen;
   }
 
+  // A render that runs until the test ends it: `outcome` is what the render calls, `started` resolves when it starts
+  // and `end(outcome)` ends it.
+  function heldRender() {
+    const held = {};
+    held.started = new Promise((resolve) => {
+      held.outcome = () => {
+        resolve();
+        return new Promise((end) => { held.end = end; });
+      };
+    });
+    return held;
+  }
+
   test('an export that cannot reach the print page answers 500 unreachable, then the instance restarts', { timeout: 5_000 }, async () => {
-    const app = await restartingApp(['unreachable'], undefined);
+    const app = await restartingApp(['unreachable']);
     try {
       const answer = await post({ document: DOC }, { 'x-api-key': KEY }, 'pdf', app.port);
       assert.equal(answer.status, 500);
       assert.deepEqual(answer.body, { success: false, error: 'Export failed', stage: 'load', code: 'unreachable' });
       await app.restarted;
-      assert.equal(app.restarts, 1);
+      assert.deepEqual(app.restarts, [{ running: 0, finished: 1 }]);
     } finally {
-      app.server.close();
+      app.close();
     }
   });
 
   test('the restart counts unreachable exports in a row: any export that ran in between starts the count again', { timeout: 5_000 }, async () => {
-    const app = await restartingApp(['unreachable', 'ok', 'unreachable', 'failed', 'unreachable', 'busy', 'unreachable'], 2);
+    const app = await restartingApp(['unreachable', 'ok', 'unreachable', 'failed', 'unreachable', 'busy', 'unreachable'], {
+      unreachableLimit: 2,
+    });
     try {
       const statuses = [];
-      for (let n = 0; n < 6; n += 1) statuses.push((await post({ document: DOC }, { 'x-api-key': KEY }, 'pdf', app.port)).status);
+      for (let n = 0; n < 6; n += 1) statuses.push((await app.post()).status);
       assert.deepEqual(statuses, [500, 200, 500, 500, 500, 503]);
-      assert.equal(app.restarts, 0, 'restarted before two in a row');
+      assert.equal(app.restarts.length, 0, 'restarted before two in a row');
       // A busy answer ran nothing: the export before it and the one after it are two in a row.
-      assert.equal((await post({ document: DOC }, { 'x-api-key': KEY }, 'pdf', app.port)).status, 500);
+      assert.equal((await app.post()).status, 500);
       await app.restarted;
-      assert.equal(app.restarts, 1);
+      assert.equal(app.restarts.length, 1);
     } finally {
-      app.server.close();
+      app.close();
+    }
+  });
+
+  test('a due restart waits for an export still running, which answers in full; a new export meanwhile is busy', { timeout: 5_000 }, async () => {
+    const healthy = heldRender();
+    const app = await restartingApp([healthy.outcome, 'unreachable', 'ok']);
+    try {
+      const running = app.post();
+      await healthy.started;
+      assert.equal((await app.post()).status, 500);
+      const refused = await app.post();
+      assert.equal(refused.status, 503);
+      assert.equal((await refused.json()).code, 'busy');
+      assert.equal(app.rendered, 2, 'an export started after the restart was due');
+      assert.equal(app.restarts.length, 0, 'restarted with an export still running');
+      healthy.end('ok');
+      const answer = await running;
+      assert.equal(answer.status, 200);
+      assert.equal(Buffer.from(await answer.arrayBuffer()).toString(), '%PDF-1.7 test');
+      await app.restarted;
+      // Once: after all three answers, the running one's included.
+      assert.deepEqual(app.restarts, [{ running: 0, finished: 3 }]);
+    } finally {
+      app.close();
+    }
+  });
+
+  test('a due restart waits for a running export no longer than its limit', { timeout: 5_000 }, async () => {
+    const stuck = heldRender();
+    const app = await restartingApp([stuck.outcome, 'unreachable'], { drainLimitMs: 50 });
+    const stuckClosed = new Promise((resolve) => app.server.once('request', (_req, res) => res.once('close', resolve)));
+    const leave = new AbortController();
+    try {
+      const running = app.post(leave.signal).catch(() => 'left');
+      await stuck.started;
+      assert.equal((await app.post()).status, 500);
+      await app.restarted;
+      assert.deepEqual(app.restarts, [{ running: 1, finished: 1 }]);
+      leave.abort();
+      assert.equal(await running, 'left');
+      await stuckClosed;
+      assert.equal(app.restarts.length, 1, 'restarted again when the last export left');
+    } finally {
+      app.close();
+    }
+  });
+
+  test('a caller that left before its export failed unreachable still restarts the instance, once', { timeout: 5_000 }, async () => {
+    const pending = heldRender();
+    const app = await restartingApp([pending.outcome]);
+    const closedOnServer = new Promise((resolve) => app.server.once('request', (_req, res) => res.once('close', resolve)));
+    const leave = new AbortController();
+    try {
+      const leaving = app.post(leave.signal).catch(() => 'left');
+      await pending.started;
+      leave.abort();
+      assert.equal(await leaving, 'left');
+      await closedOnServer;
+      pending.end('unreachable');
+      await app.restarted;
+      assert.deepEqual(app.restarts, [{ running: 0, finished: 0 }]);
+    } finally {
+      app.close();
     }
   });
 });

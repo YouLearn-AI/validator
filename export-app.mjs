@@ -27,6 +27,9 @@ const DIRECTIONS = new Set(['ltr', 'rtl']);
 // it got (10 of 10 on 5 instances, Dec 22-23), and with one export per instance a retry could find the same idle
 // instance again; a fresh instance costs one Chromium start.
 export const UNREACHABLE_EXPORTS_BEFORE_RESTART = 1;
+// How long a due restart waits for the exports still running on the instance to answer: no export answers later
+// than the service's 120 s request limit (export-renderer.mjs EXPORT_DEFAULTS: deadline, teardown and a reset).
+export const RESTART_DRAIN_LIMIT_MS = 120_000;
 
 const isText = (value, max) => typeof value === 'string' && value.length <= max;
 
@@ -58,23 +61,47 @@ export function documentProblem(body) {
   return null;
 }
 
+// The answer to an export this instance will not start now.
+function busy(res) {
+  res.set('Retry-After', '5');
+  return res.status(503).json({ success: false, error: new ExportBusy().message, code: 'busy' });
+}
+
 /**
  * @param {{ render: (doc: object, format: keyof typeof EXPORT_FORMATS) => Promise<object>, key?: string,
- *   log?: Console, restart?: () => void, unreachableLimit?: number }} options
- *   render: export-renderer.mjs createExportRenderer's. restart: called once the answer to the
- *   `unreachableLimit`-th export in a row that could not reach the print page has gone.
+ *   log?: Console, restart?: (state: { running: number }) => void, unreachableLimit?: number,
+ *   drainLimitMs?: number }} options
+ *   render: export-renderer.mjs createExportRenderer's. restart: called once, after the `unreachableLimit`-th export
+ *   in a row that could not reach the print page. From then on every new export is answered busy, and restart
+ *   comes when every export still running has answered (running 0), or after `drainLimitMs` with the exports
+ *   still running.
  */
 export function createExportApp({
   render, key = process.env.RENDER_API_KEY || '', log = console, restart = null,
-  unreachableLimit = UNREACHABLE_EXPORTS_BEFORE_RESTART,
+  unreachableLimit = UNREACHABLE_EXPORTS_BEFORE_RESTART, drainLimitMs = RESTART_DRAIN_LIMIT_MS,
 }) {
   const app = express();
   const auth = renderAuth({ key, required: true, log });
   let unreachableInARow = 0;
+  // Exports started whose answer has not gone (or whose caller has not left).
+  let answering = 0;
+  let restartDue = false;
+  let restarted = false;
+  let drainTimer;
+  const restartNow = () => {
+    if (restarted) return;
+    restarted = true;
+    clearTimeout(drainTimer);
+    restart({ running: answering });
+  };
   // Counts an export that ran (not one refused as busy): reached the print page or not.
-  const counted = (res, unreachable) => {
+  const counted = (unreachable) => {
     unreachableInARow = unreachable ? unreachableInARow + 1 : 0;
-    if (restart && unreachableInARow >= unreachableLimit) res.once('close', restart);
+    if (!restart || restartDue || unreachableInARow < unreachableLimit) return;
+    restartDue = true;
+    // A caller that left before this answer was counted out already: nothing may be left to wait for.
+    if (answering === 0) restartNow();
+    else drainTimer = setTimeout(restartNow, drainLimitMs);
   };
 
   app.get('/health', (_req, res) => {
@@ -85,6 +112,13 @@ export function createExportApp({
   const renderRoute = (format) => async (req, res) => {
     const problem = documentProblem(req.body);
     if (problem) return res.status(400).json({ success: false, error: problem });
+    if (restartDue) return busy(res);
+    answering += 1;
+    // Before the render: a caller that leaves while it runs is counted out then, not after it.
+    res.once('close', () => {
+      answering -= 1;
+      if (restartDue && answering === 0) restartNow();
+    });
     try {
       const { file, diagrams, imagesFailed, blocked, ms } = await render(req.body.document, format);
       res.set({
@@ -98,21 +132,18 @@ export function createExportApp({
         'Cache-Control': 'no-store',
         'X-Export-Ms': String(ms),
       });
-      counted(res, false);
+      counted(false);
       return res.status(200).end(file);
     } catch (error) {
-      if (error instanceof ExportBusy) {
-        res.set('Retry-After', '5');
-        return res.status(503).json({ success: false, error: error.message, code: 'busy' });
-      }
+      if (error instanceof ExportBusy) return busy(res);
       if (error instanceof ExportTimeout) {
-        counted(res, false);
+        counted(false);
         return res.status(504).json({ success: false, error: 'Export timed out', code: 'deadline' });
       }
       // The stage and an allowlisted code only, never the error's message: it can quote the page.
       const stage = error instanceof ExportFailed ? error.stage : 'unknown';
       const code = error instanceof ExportFailed ? error.code : errorCode(error);
-      counted(res, code === PRINT_PAGE_UNREACHABLE);
+      counted(code === PRINT_PAGE_UNREACHABLE);
       return res.status(500).json({ success: false, error: 'Export failed', stage, code });
     }
   };
