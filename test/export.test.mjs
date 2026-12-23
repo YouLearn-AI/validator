@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,8 +26,10 @@ import {
   WordConverter, WordFailed,
 } from '../export-docx.mjs';
 import {
-  createExportRenderer, exportRequestAllowed, ExportBusy, ExportFailed, ExportTimeout, printOrigin, printPageUrl,
+  createExportRenderer, exportGuardOptions, exportRequestAllowed, ExportBusy, ExportFailed, ExportTimeout, printOrigin,
+  printPageUrl,
 } from '../export-renderer.mjs';
+import { makeSelfSignedP384Cert } from './fixtures/self-signed-cert.mjs';
 
 const KEY = 'test-export-key-0123456789';
 const FAKE_PUBLIC = '93.184.216.34';
@@ -195,8 +198,8 @@ describe('export app', () => {
   const calls = [];
   let behaviour = 'ok';
 
-  async function post(body, headers = { 'x-api-key': KEY }, format = 'pdf') {
-    const response = await fetch(`http://127.0.0.1:${port}/render-${format}`, {
+  async function post(body, headers = { 'x-api-key': KEY }, format = 'pdf', at = port) {
+    const response = await fetch(`http://127.0.0.1:${at}/render-${format}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify(body),
@@ -291,6 +294,61 @@ describe('export app', () => {
     const failed = await post({ document: DOC });
     assert.equal(failed.status, 500);
     assert.deepEqual(failed.body, { success: false, error: 'Export failed', stage: 'draw', code: 'page_failed' });
+  });
+
+  // An app whose renders end as `outcomes` say, in turn, and that counts its restarts (ops I-3811). `limit`
+  // undefined: the app's own.
+  async function restartingApp(outcomes, limit) {
+    const { log } = collectingLog();
+    let restarted;
+    const seen = { restarts: 0, restarted: new Promise((resolve) => { restarted = resolve; }) };
+    seen.server = http.createServer(createExportApp({
+      key: KEY,
+      log,
+      unreachableLimit: limit,
+      restart: () => {
+        seen.restarts += 1;
+        restarted();
+      },
+      render: async () => {
+        const outcome = outcomes.shift();
+        if (outcome === 'busy') throw new ExportBusy();
+        if (outcome === 'unreachable') throw new ExportFailed('load', 'unreachable');
+        if (outcome === 'failed') throw new ExportFailed('draw', 'page_failed');
+        return { file: Buffer.from('%PDF-1.7 test'), diagrams: 0, imagesFailed: 0, blocked: 0, ms: 5 };
+      },
+    }));
+    seen.port = await listen(seen.server);
+    return seen;
+  }
+
+  test('an export that cannot reach the print page answers 500 unreachable, then the instance restarts', async () => {
+    const app = await restartingApp(['unreachable'], undefined);
+    try {
+      const answer = await post({ document: DOC }, { 'x-api-key': KEY }, 'pdf', app.port);
+      assert.equal(answer.status, 500);
+      assert.deepEqual(answer.body, { success: false, error: 'Export failed', stage: 'load', code: 'unreachable' });
+      await app.restarted;
+      assert.equal(app.restarts, 1);
+    } finally {
+      app.server.close();
+    }
+  });
+
+  test('the restart counts unreachable exports in a row: any export that ran in between starts the count again', async () => {
+    const app = await restartingApp(['unreachable', 'ok', 'unreachable', 'failed', 'unreachable', 'busy', 'unreachable'], 2);
+    try {
+      const statuses = [];
+      for (let n = 0; n < 6; n += 1) statuses.push((await post({ document: DOC }, { 'x-api-key': KEY }, 'pdf', app.port)).status);
+      assert.deepEqual(statuses, [500, 200, 500, 500, 500, 503]);
+      assert.equal(app.restarts, 0, 'restarted before two in a row');
+      // A busy answer ran nothing: the export before it and the one after it are two in a row.
+      assert.equal((await post({ document: DOC }, { 'x-api-key': KEY }, 'pdf', app.port)).status, 500);
+      await app.restarted;
+      assert.equal(app.restarts, 1);
+    } finally {
+      app.server.close();
+    }
   });
 });
 
@@ -860,6 +918,121 @@ describe('export renderer in Chromium', { timeout: 180_000 }, () => {
     assert.ok(lines.some((l) => l.startsWith('[EXPORT] timed_out format=pdf stage=load')));
     // The renderer takes the next export once the timed-out one is torn down.
     await assert.rejects(stuck(DOC), (e) => e instanceof ExportTimeout);
+  });
+});
+
+// The print page on its own HTTPS origin, as in production (https://print.test, held to TLS 1.3 + X25519MLKEM768 by
+// the egress guard), and the ways an instance can fail to reach it (ops I-3811). Lookup and connect are fakes: each
+// case sets where print.test leads. A load that cannot reach the page fails at once, with its own code, and the leg
+// that failed is logged.
+describe('a print page this instance cannot reach', { timeout: 180_000 }, () => {
+  const PRINT_URL = 'https://print.test/export-print';
+  // Long enough that a case which waits for it is told apart from one that fails at once.
+  const LOAD_LIMIT_MS = 20_000;
+  const HELLO_LIMIT_MS = 300;
+  const READY_PAGE = '<!doctype html><html><body><main id="doc"></main><script>'
+    + 'window.__youlearnExportRender = async (doc) => { document.getElementById("doc").textContent = doc.title; '
+    + 'return { diagrams: 0, imagesFailed: 0 }; };</script></body></html>';
+  const guardLog = collectingLog();
+  const servers = {};
+  const ports = {};
+  let leadsTo = 'page';
+  let pageStatus = 200;
+  let browser;
+
+  before(async () => {
+    const creds = makeSelfSignedP384Cert();
+    const pq = { ...creds, minVersion: 'TLSv1.3', ecdhCurve: 'X25519MLKEM768' };
+    servers.page = https.createServer(pq, (_req, res) => {
+      res.writeHead(pageStatus, { 'content-type': 'text/html' }).end(pageStatus === 200 ? READY_PAGE : 'error');
+    });
+    // Takes the TLS handshake, then never answers the request.
+    servers.stalled = https.createServer(pq, () => {});
+    servers.silent = net.createServer((socket) => { socket.on('error', () => {}); socket.resume(); });
+    servers.refused = net.createServer();
+    for (const [name, server] of Object.entries(servers)) ports[name] = await listen(server);
+    await new Promise((resolve) => servers.refused.close(resolve));
+    const lookup = async (host) => {
+      if (host !== 'print.test') throw Object.assign(new Error('not found'), { code: 'ENOTFOUND' });
+      if (leadsTo === 'dns_error') throw Object.assign(new Error('try again'), { code: 'EAI_AGAIN' });
+      return [{ address: FAKE_PUBLIC, family: 4 }];
+    };
+    const connect = () => {
+      const socket = net.connect({ host: '127.0.0.1', port: ports[leadsTo] });
+      Object.defineProperty(socket, 'remoteAddress', { get: () => FAKE_PUBLIC });
+      return socket;
+    };
+    browser = new GuardedBrowser({
+      killable: true,
+      log: guardLog.log,
+      guard: {
+        ...exportGuardOptions(printOrigin(PRINT_URL)), lookup, connect, log: guardLog.log, helloTimeoutMs: HELLO_LIMIT_MS,
+      },
+    });
+  });
+  after(async () => {
+    await browser.close();
+    for (const server of Object.values(servers)) {
+      server.closeAllConnections?.();
+      server.close();
+    }
+  });
+
+  // The stand-in page's certificate is self-signed: its contexts take it. Everything else is the service's.
+  const renderer = (log, gotoTimeoutMs = LOAD_LIMIT_MS) => createExportRenderer({
+    newContext: (options) => browser.newContext({ ...options, ignoreHTTPSErrors: true }),
+    running: () => browser.running(),
+    reset: () => browser.reset(),
+  }, { printUrl: PRINT_URL, log, options: { gotoTimeoutMs } });
+
+  async function failure(render) {
+    const started = Date.now();
+    const error = await render(DOC).then(() => assert.fail('rendered'), (e) => e);
+    assert.ok(error instanceof ExportFailed, String(error));
+    return { stage: error.stage, code: error.code, ms: Date.now() - started };
+  }
+
+  test('a print page that answers over strict TLS prints', async () => {
+    leadsTo = 'page';
+    pageStatus = 200;
+    const { log } = collectingLog();
+    const result = await renderer(log)(DOC);
+    assert.equal(result.file.subarray(0, 5).toString(), '%PDF-');
+  });
+
+  test('a lookup error, a refused connection or a server that sends no TLS hello: unreachable at once, its leg logged', async () => {
+    for (const [name, leg] of [
+      ['dns_error', 'leg=dns code=EAI_AGAIN origin=print.test:443 address=- ms='],
+      ['refused', `leg=connect code=ECONNREFUSED origin=print.test:443 address=${FAKE_PUBLIC} ms=`],
+      ['silent', `leg=tls code=timeout origin=print.test:443 address=${FAKE_PUBLIC} ms=`],
+    ]) {
+      leadsTo = name;
+      const { log, lines } = collectingLog();
+      const failed = await failure(renderer(log));
+      assert.deepEqual({ stage: failed.stage, code: failed.code }, { stage: 'load', code: 'unreachable' }, name);
+      assert.ok(failed.ms < LOAD_LIMIT_MS, `${name} waited ${failed.ms} ms`);
+      assert.ok(guardLog.lines.some((l) => l.startsWith(`[EGRESS_LEG_FAILED] ${leg}`)), `${name}: ${guardLog.lines.join('\n')}`);
+      assert.ok(lines.some((l) => l.startsWith('[EXPORT] failed format=pdf stage=load code=unreachable ')), lines.join('\n'));
+    }
+  });
+
+  test('a print page that answers an error status is page_status at once, logged as the http leg', async () => {
+    leadsTo = 'page';
+    pageStatus = 500;
+    const { log, lines } = collectingLog();
+    const failed = await failure(renderer(log));
+    assert.deepEqual({ stage: failed.stage, code: failed.code }, { stage: 'load', code: 'page_status' });
+    assert.ok(failed.ms < LOAD_LIMIT_MS, `waited ${failed.ms} ms`);
+    assert.ok(lines.some((l) => l.startsWith('[EXPORT_LEG_FAILED] leg=http code=status_500 origin=print.test:443 ms=')), lines.join('\n'));
+    pageStatus = 200;
+  });
+
+  test('a print page that never answers is unreachable at the load\'s limit, logged as the http leg', async () => {
+    leadsTo = 'stalled';
+    const { log, lines } = collectingLog();
+    const failed = await failure(renderer(log, 1500));
+    assert.deepEqual({ stage: failed.stage, code: failed.code }, { stage: 'load', code: 'unreachable' });
+    assert.ok(lines.some((l) => l.startsWith('[EXPORT_LEG_FAILED] leg=http code=timeout origin=print.test:443 ms=')), lines.join('\n'));
   });
 });
 

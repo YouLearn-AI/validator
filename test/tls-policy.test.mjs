@@ -5,17 +5,17 @@
 
 import { after, before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { startEgressProxy } from '../egress-guard.mjs';
 import { exportGuardOptions, printOrigin } from '../export-renderer.mjs';
+import { makeSelfSignedP384Cert } from './fixtures/self-signed-cert.mjs';
 import {
   captureClientHello,
   configureNodeInternalTls,
@@ -51,26 +51,6 @@ function listen(server) {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => resolve(server.address().port));
   });
-}
-
-function makeSelfSignedP384Cert() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'validator-tls-test-'));
-  const keyPath = path.join(dir, 'key.pem');
-  const certPath = path.join(dir, 'cert.pem');
-  try {
-    execFileSync('openssl', [
-      'req', '-x509', '-newkey', 'ec',
-      '-pkeyopt', 'ec_paramgen_curve:secp384r1',
-      '-nodes', '-days', '1',
-      '-subj', '/CN=internal.test',
-      '-addext', 'subjectAltName=DNS:internal.test,DNS:external.test,IP:127.0.0.1',
-      '-keyout', keyPath,
-      '-out', certPath,
-    ], { stdio: 'pipe' });
-    return { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) };
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
 }
 
 function buildTlsRecord(contentType, payload, legacyVersion = 0x0303) {
@@ -684,6 +664,94 @@ describe('internal HTTPS client and egress-guard strictTls enforcement', () => {
     } finally {
       await proxy.close();
       mockUpstream.close();
+    }
+  });
+
+  // Each way the export service's print origin can be out of reach, with short leg limits (ops I-3811): the guard
+  // answers or closes at once, names the leg in its answer, and logs one line naming the origin, never another host.
+  test('a failed leg to a strict origin ends at once, is named in the answer and logged; another host\'s is not logged', { timeout: 10_000 }, async () => {
+    const { lines, log } = collectingLog();
+    const alert = buildTlsRecord(0x15, Buffer.from([0x02, 0x28]));
+    const upstreams = {
+      silent: net.createServer((socket) => { socket.on('error', () => {}); socket.resume(); }),
+      partial: net.createServer((socket) => {
+        socket.on('error', () => {});
+        socket.once('data', () => socket.write(Buffer.from([0x16, 0x03, 0x03, 0x00, 0x7a, 0x02])));
+      }),
+      closed: net.createServer((socket) => { socket.on('error', () => {}); socket.once('data', () => socket.end()); }),
+      alert: net.createServer((socket) => { socket.on('error', () => {}); socket.once('data', () => socket.end(alert)); }),
+      refused: net.createServer(),
+    };
+    const ports = {};
+    for (const [name, server] of Object.entries(upstreams)) ports[name] = await listen(server);
+    await new Promise((resolve) => upstreams.refused.close(resolve));
+    let mode;
+    const proxy = await startEgressProxy({
+      lookup: async () => {
+        if (mode === 'dns_error') throw Object.assign(new Error('try again'), { code: 'EAI_AGAIN' });
+        if (mode === 'dns_hang') return new Promise(() => {});
+        return [{ address: FAKE_PUBLIC, family: 4 }];
+      },
+      connect: () => {
+        // A connection attempt nobody answers: neither connected nor refused.
+        if (mode === 'dropped') return new net.Socket();
+        const socket = net.connect({ host: '127.0.0.1', port: ports[mode] });
+        Object.defineProperty(socket, 'remoteAddress', { get: () => FAKE_PUBLIC });
+        return socket;
+      },
+      log,
+      logHosts: false,
+      httpsOnly: true,
+      strictTls: [{ host: 'internal.test', port: 443 }],
+      lookupTimeoutMs: 50,
+      connectTimeoutMs: 50,
+      helloTimeoutMs: 50,
+    });
+    // CONNECT, then a ClientHello's first bytes on a tunnel: the answer, its failed leg, and the bytes that came back.
+    const open = (target) => new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port: proxy.port, method: 'CONNECT', path: target });
+      req.once('error', reject);
+      req.once('connect', (res, socket) => {
+        const answer = { status: res.statusCode, leg: res.headers['x-egress-failed'], bytes: 0 };
+        if (res.statusCode !== 200) {
+          socket.destroy();
+          return resolve(answer);
+        }
+        socket.on('data', (chunk) => { answer.bytes += chunk.length; });
+        socket.on('error', () => {});
+        socket.once('close', () => resolve(answer));
+        return socket.write(Buffer.from([0x16, 0x03, 0x01]));
+      });
+      req.end();
+    });
+    const legLine = (prefix) => lines.find((l) => l.startsWith(`[EGRESS_LEG_FAILED] ${prefix}`));
+    const origin = 'origin=internal.test:443';
+    try {
+      for (const [name, answer, line] of [
+        ['dns_error', { status: 502, leg: 'dns', bytes: 0 }, `leg=dns code=EAI_AGAIN ${origin} address=- ms=`],
+        ['dns_hang', { status: 502, leg: 'dns', bytes: 0 }, `leg=dns code=timeout ${origin} address=- ms=`],
+        ['refused', { status: 502, leg: 'connect', bytes: 0 }, `leg=connect code=ECONNREFUSED ${origin} address=${FAKE_PUBLIC} ms=`],
+        ['dropped', { status: 502, leg: 'connect', bytes: 0 }, `leg=connect code=timeout ${origin} address=${FAKE_PUBLIC} ms=`],
+        ['silent', { status: 200, leg: undefined, bytes: 0 }, `leg=tls code=timeout ${origin} address=${FAKE_PUBLIC} ms=`],
+        ['partial', { status: 200, leg: undefined, bytes: 0 }, `leg=tls code=timeout ${origin} address=${FAKE_PUBLIC} ms=`],
+        ['closed', { status: 200, leg: undefined, bytes: 0 }, `leg=tls code=closed ${origin} address=${FAKE_PUBLIC} ms=`],
+        // The alert itself still reaches the client, which reports it.
+        ['alert', { status: 200, leg: undefined, bytes: alert.length }, `leg=tls code=alert_40 ${origin} address=${FAKE_PUBLIC} ms=`],
+      ]) {
+        mode = name;
+        assert.deepEqual(await open('internal.test:443'), answer, name);
+        assert.ok(legLine(line), `${name}: ${lines.join('\n')}`);
+      }
+      const logged = lines.length;
+      for (const name of ['dns_error', 'refused']) {
+        mode = name;
+        assert.equal((await open('external.test:443')).status, 502, name);
+      }
+      assert.equal(lines.length, logged, 'a host the service does not own is logged');
+      assert.equal(proxy.refusals(), 0, 'an unreachable origin is not a refusal');
+    } finally {
+      await proxy.close();
+      for (const server of Object.values(upstreams)) server.close();
     }
   });
 });

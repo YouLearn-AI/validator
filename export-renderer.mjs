@@ -19,11 +19,18 @@
 // port 443, never an internal one. The context has no cookies: the page is signed in as nobody. One render at a
 // time per instance; a hard deadline ends a render that runs too long. Logs hold codes, counts and times only,
 // never the outputs' text, titles or a URL.
+//
+// A print page this instance cannot get fails the render at once, not after the page load's 30 s (ops I-3811): the
+// guard could not get there (its answer names the leg in EGRESS_FAILED_HEADER, and it logs that leg), the
+// connection broke under the request, or no answer came before the load's limit: code unreachable, on which the
+// instance restarts (export-app.mjs). An answer that is not 200: code page_status. The renderer logs the legs the
+// guard cannot see: [EXPORT_LEG_FAILED] leg=http code=<timeout|failed|status_N> origin=<host:port> ms=<n>.
 
 import {
   createConcurrencyGate, DEFAULT_SERVER_CONCURRENCY, MAX_SERVER_CONCURRENCY,
   parseMaxConcurrency as parseSharedMaxConcurrency,
 } from './concurrency-gate.mjs';
+import { EGRESS_FAILED_HEADER } from './egress-guard.mjs';
 import { errorCode } from './request-errors.mjs';
 import {
   DOCX_TYPE, WORD_LIMITS, WordFailed, wordPictures, wordSource,
@@ -162,6 +169,10 @@ export class ExportFailed extends Error {
     this.code = code;
   }
 }
+
+// The codes of a print page that did not load (the renderer's header comment).
+export const PRINT_PAGE_UNREACHABLE = 'unreachable';
+export const PRINT_PAGE_STATUS = 'page_status';
 
 export class ExportTimeout extends Error {
   constructor(ms) {
@@ -371,6 +382,8 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
   const o = { ...EXPORT_DEFAULTS, ...options };
   validateRendererOptions(o);
   const allowedOrigin = new URL(printUrl).origin;
+  const print = printOrigin(printUrl);
+  const printLeg = `${print.host}:${print.port}`;
   const slots = createConcurrencyGate(o.maxConcurrency);
   const assetCache = createExportAssetCache({
     maxBytes: o.assetCacheMaxBytes,
@@ -396,11 +409,21 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
     const deadlineAt = t0 + o.deadlineMs;
     const warm = guardedBrowser.running();
     const language = languageTag(doc.language);
+    const pageUrl = printPageUrl(printUrl, language);
     let stage = 'launch';
     let context = null;
     // Requests the page made that a print does not need (exportRequestAllowed), aborted in the browser.
     let blocked = 0;
     let cacheHits = 0;
+    // The print page's own request: when its fetch started (null when none is out), and the code it failed with.
+    let printPageFetchStarted = null;
+    let printPageFailure = null;
+    // legCode: the http leg's code for the line, or null when the guard logged the leg that failed.
+    const printPageFailed = (code, legCode, started) => {
+      if (printPageFailure) return;
+      printPageFailure = code;
+      if (legCode) log.warn(`[EXPORT_LEG_FAILED] leg=http code=${legCode} origin=${printLeg} ms=${Date.now() - started}`);
+    };
     // Set when the render ends (the deadline included): a context that opens after that is closed at once, and a
     // Word conversion that has not started never starts.
     let ended = false;
@@ -456,18 +479,35 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
             }
           }
 
+          const isPrintPage = request.isNavigationRequest() && url === pageUrl;
+          const fetchStarted = Date.now();
+          if (isPrintPage) printPageFetchStarted = fetchStarted;
           let response;
           try {
             // maxRedirects 0: a redirect comes back as it is, never followed.
             response = await route.fetch({ maxRedirects: 0, timeout: o.gotoTimeoutMs });
-          } catch {
-            // The guard refused it, it timed out, or the render ended.
+          } catch (error) {
+            // The connection broke under it, it timed out, or the render ended (its context closed).
+            if (isPrintPage && error?.name !== 'TargetClosedError') {
+              printPageFailed(PRINT_PAGE_UNREACHABLE, error?.name === 'TimeoutError' ? 'timeout' : 'failed', fetchStarted);
+            }
             return route.abort('failed').catch(() => {});
+          } finally {
+            if (isPrintPage) printPageFetchStarted = null;
           }
           const status = response.status();
+          if (isPrintPage && headerValue(response.headers(), EGRESS_FAILED_HEADER) !== undefined) {
+            // The guard's own answer: it could not get there, and logged the leg.
+            printPageFailed(PRINT_PAGE_UNREACHABLE, null, fetchStarted);
+            return route.abort('failed').catch(() => {});
+          }
           if (REDIRECT_STATUSES.has(status)) {
             blocked += 1;
             return route.abort('blockedbyclient').catch(() => {});
+          }
+          if (isPrintPage && status !== 200) {
+            printPageFailed(PRINT_PAGE_STATUS, `status_${status}`, fetchStarted);
+            return route.abort('failed').catch(() => {});
           }
 
           if (cacheKey) {
@@ -498,12 +538,22 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
         // page the PDF prints.
         await page.emulateMedia({ media: 'print' });
         stage = 'load';
-        await page.goto(printPageUrl(printUrl, language), { waitUntil: 'domcontentloaded', timeout: o.gotoTimeoutMs });
-        await page.waitForFunction(
-          () => typeof window.__youlearnExportRender === 'function',
-          undefined,
-          { timeout: o.gotoTimeoutMs },
-        );
+        try {
+          await page.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: o.gotoTimeoutMs });
+          await page.waitForFunction(
+            () => typeof window.__youlearnExportRender === 'function',
+            undefined,
+            { timeout: o.gotoTimeoutMs },
+          );
+        } catch (error) {
+          if (printPageFailure) throw new ExportFailed('load', printPageFailure);
+          // The load's limit passed with the print page's own request still unanswered.
+          if (printPageFetchStarted !== null) {
+            printPageFailed(PRINT_PAGE_UNREACHABLE, 'timeout', printPageFetchStarted);
+            throw new ExportFailed('load', PRINT_PAGE_UNREACHABLE);
+          }
+          throw error;
+        }
         stage = 'draw';
         let drawn;
         try {
