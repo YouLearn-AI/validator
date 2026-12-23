@@ -10,7 +10,8 @@
 // The viewport is the A4 page's printable width, so what the page lays out on screen is what prints.
 //
 // What the page may reach is only what a print needs. In the browser (exportRequestAllowed): any request to the
-// print page's own origin (its scripts, styles, fonts), and images over HTTPS on port 443; every other request is
+// print page's own origin (its scripts, styles, fonts), our anatomy library's published files, which a drawing in an
+// answer loads its figure from, and images over HTTPS on port 443; every other request is
 // aborted and WebSockets are closed. Playwright sends a redirect's next hop on without asking the route again, so
 // every request but an image is fetched by the renderer through the same guard and a redirect is refused: a
 // request to the print page's origin is never sent on to another origin. Under that, the GuardedBrowser (guarded-browser.mjs) keeps the sandbox on
@@ -76,6 +77,10 @@ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 // The statuses a browser follows to a Location: refused for anything but an image (createExportRenderer).
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
+// Our anatomy library's published files: the web app's INLINE_VISUAL_ANATOMY_URL
+// (packages/libs/utils/src/lib/inline-visual/frame.ts), any version of it.
+const ANATOMY_LIBRARY = 'https://d2jpcwnwu6hsey.cloudfront.net/anatomy/';
+
 /** The language tag to print in: `language` when it is a tag, else English. */
 export function languageTag(language) {
   return typeof language === 'string' && LANGUAGE_TAG.test(language) ? language : 'en';
@@ -124,8 +129,8 @@ export function printPageUrl(printUrl, language) {
 }
 
 /**
- * Whether the print page may make this request: anything from the print page's own origin, and images over
- * HTTPS on the default port. Everything else (a fetch, a script, a frame or a font from anywhere else, plain
+ * Whether the print page may make this request: anything from the print page's own origin, a file of our anatomy
+ * library, and images over HTTPS on the default port. Everything else (a fetch, a script, a frame or a font from anywhere else, plain
  * http, another port) is aborted before it leaves the browser.
  * @param {{ url: string, resourceType: string }} request
  * @param {string} allowedOrigin the print page's origin (new URL(printUrl).origin)
@@ -137,7 +142,7 @@ export function exportRequestAllowed({ url, resourceType }, allowedOrigin) {
   } catch {
     return false;
   }
-  if (parsed.origin === allowedOrigin) return true;
+  if (parsed.origin === allowedOrigin || parsed.href.startsWith(ANATOMY_LIBRARY)) return true;
   return resourceType === 'image' && parsed.protocol === 'https:' && parsed.port === '';
 }
 

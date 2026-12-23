@@ -166,11 +166,18 @@ describe('printPageUrl, printOrigin and exportRequestAllowed', () => {
     assert.equal(printOrigin('http://app.youlearn.ai/export-print').reachable, false);
     assert.equal(printOrigin('https://app.youlearn.ai:8443/export-print').reachable, false);
   });
-  test('the page may load its own origin and HTTPS images, nothing else', () => {
+  test('the page may load its own origin, the anatomy library and HTTPS images, nothing else', () => {
     const origin = 'https://app.youlearn.ai';
     const allowed = (url, resourceType) => exportRequestAllowed({ url, resourceType }, origin);
     assert.equal(allowed('https://app.youlearn.ai/_next/static/app.js', 'script'), true);
     assert.equal(allowed('https://cdn.example.org/cell.png', 'image'), true);
+    const library = 'https://d2jpcwnwu6hsey.cloudfront.net/anatomy';
+    assert.equal(allowed(`${library}/atlas-v2/atlas.js`, 'script'), true);
+    assert.equal(allowed(`${library}/atlas-v2/heart.webp`, 'fetch'), true);
+    assert.equal(allowed(`${library}/../other/a.js`, 'script'), false);
+    assert.equal(allowed(`${library}.evil/a.js`, 'script'), false);
+    assert.equal(allowed('https://d2jpcwnwu6hsey.cloudfront.net.evil.test/anatomy/a.js', 'script'), false);
+    assert.equal(allowed('http://d2jpcwnwu6hsey.cloudfront.net/anatomy/a.js', 'script'), false);
     assert.equal(allowed('https://cdn.example.org/track', 'fetch'), false);
     assert.equal(allowed('https://cdn.example.org/a.js', 'script'), false);
     assert.equal(allowed('https://cdn.example.org/f.woff2', 'font'), false);
