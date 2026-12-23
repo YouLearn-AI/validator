@@ -10,7 +10,7 @@ import express from 'express';
 import { renderAuth } from './render-auth.mjs';
 import { errorCode, jsonErrorHandler } from './request-errors.mjs';
 import {
-  EXPORT_FORMATS, ExportBusy, ExportFailed, ExportTimeout, PRINT_PAGE_UNREACHABLE,
+  EXPORT_FORMATS, ExportBusy, ExportFailed, ExportTimeout, PRINT_PAGE_OUT_OF_REACH,
 } from './export-renderer.mjs';
 
 // A 600k-character summary's chunks are about 1.5 MB of JSON (I-1177's longest test document).
@@ -22,10 +22,11 @@ const MAX_TITLE = 300;
 const MAX_LANGUAGE = 35;
 const DIRECTIONS = new Set(['ltr', 'rtl']);
 
-// Exports in a row whose print page this instance could not reach (code unreachable), after which it restarts once
-// it has answered, so Cloud Run starts a fresh one (ops I-3811). One: an instance that failed one failed every export
-// it got (10 of 10 on 5 instances, Dec 22-23), and with one export per instance a retry could find the same idle
-// instance again; a fresh instance costs one Chromium start.
+// Exports in a row whose print page this instance could not reach (PRINT_PAGE_OUT_OF_REACH: code unreachable, or
+// page_refused, an edge in front of the web app refusing it), after which it restarts once it has answered, so Cloud
+// Run starts a fresh one (ops I-3811). One: an instance that failed one failed every export it got (10 of 10 on 5
+// instances, Dec 22-23; refused 5 of 5 on one instance, Dec 23), and with one export per instance a retry could find
+// the same idle instance again; a fresh instance costs one Chromium start.
 export const UNREACHABLE_EXPORTS_BEFORE_RESTART = 1;
 // How long a due restart waits for the exports still running on the instance to answer: no export answers later
 // than the service's 120 s request limit (export-renderer.mjs EXPORT_DEFAULTS: deadline, teardown and a reset).
@@ -143,7 +144,7 @@ export function createExportApp({
       // The stage and an allowlisted code only, never the error's message: it can quote the page.
       const stage = error instanceof ExportFailed ? error.stage : 'unknown';
       const code = error instanceof ExportFailed ? error.code : errorCode(error);
-      counted(code === PRINT_PAGE_UNREACHABLE);
+      counted(PRINT_PAGE_OUT_OF_REACH.includes(code));
       return res.status(500).json({ success: false, error: 'Export failed', stage, code });
     }
   };

@@ -192,6 +192,40 @@ describe('printPageUrl, printOrigin and exportRequestAllowed', () => {
   });
 });
 
+// The export app on a loopback port over `render` (ops I-3811). It counts the renders started and the answers
+// finished, and records each restart with the answers finished by then. `options` go to createExportApp.
+async function servedExportApp(render, options = {}) {
+  const { log } = collectingLog();
+  let restarted;
+  const seen = { rendered: 0, finished: 0, restarts: [], restarted: new Promise((resolve) => { restarted = resolve; }) };
+  seen.server = http.createServer(createExportApp({
+    key: KEY,
+    log,
+    ...options,
+    restart: (state) => {
+      seen.restarts.push({ ...state, finished: seen.finished });
+      restarted();
+    },
+    render: (...args) => {
+      seen.rendered += 1;
+      return render(...args);
+    },
+  }));
+  seen.server.on('request', (_req, res) => res.once('finish', () => { seen.finished += 1; }));
+  seen.port = await listen(seen.server);
+  seen.post = (signal) => fetch(`http://127.0.0.1:${seen.port}/render-pdf`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': KEY },
+    body: JSON.stringify({ document: DOC }),
+    signal,
+  });
+  seen.close = () => {
+    seen.server.closeAllConnections();
+    seen.server.close();
+  };
+  return seen;
+}
+
 describe('export app', () => {
   let server;
   let port;
@@ -297,43 +331,17 @@ describe('export app', () => {
   });
 
   // An app whose renders end as `outcomes` say, in turn (ops I-3811): 'ok', 'busy', 'unreachable', 'failed', or a
-  // function called when the render starts that returns one of those or a promise of one. It records each restart
-  // with the answers finished by then. `options`: the app's unreachableLimit and drainLimitMs.
-  async function restartingApp(outcomes, options = {}) {
-    const { log } = collectingLog();
-    let restarted;
-    const seen = { rendered: 0, finished: 0, restarts: [], restarted: new Promise((resolve) => { restarted = resolve; }) };
-    seen.server = http.createServer(createExportApp({
-      key: KEY,
-      log,
-      ...options,
-      restart: (state) => {
-        seen.restarts.push({ ...state, finished: seen.finished });
-        restarted();
-      },
-      render: async () => {
-        seen.rendered += 1;
-        const next = outcomes.shift();
-        const outcome = await (typeof next === 'function' ? next() : next);
-        if (outcome === 'busy') throw new ExportBusy();
-        if (outcome === 'unreachable') throw new ExportFailed('load', 'unreachable');
-        if (outcome === 'failed') throw new ExportFailed('draw', 'page_failed');
-        return { file: Buffer.from('%PDF-1.7 test'), diagrams: 0, imagesFailed: 0, blocked: 0, ms: 5 };
-      },
-    }));
-    seen.server.on('request', (_req, res) => res.once('finish', () => { seen.finished += 1; }));
-    seen.port = await listen(seen.server);
-    seen.post = (signal) => fetch(`http://127.0.0.1:${seen.port}/render-pdf`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': KEY },
-      body: JSON.stringify({ document: DOC }),
-      signal,
-    });
-    seen.close = () => {
-      seen.server.closeAllConnections();
-      seen.server.close();
-    };
-    return seen;
+  // function called when the render starts that returns one of those or a promise of one. `options`: the app's
+  // unreachableLimit and drainLimitMs.
+  function restartingApp(outcomes, options = {}) {
+    return servedExportApp(async () => {
+      const next = outcomes.shift();
+      const outcome = await (typeof next === 'function' ? next() : next);
+      if (outcome === 'busy') throw new ExportBusy();
+      if (outcome === 'unreachable') throw new ExportFailed('load', 'unreachable');
+      if (outcome === 'failed') throw new ExportFailed('draw', 'page_failed');
+      return { file: Buffer.from('%PDF-1.7 test'), diagrams: 0, imagesFailed: 0, blocked: 0, ms: 5 };
+    }, options);
   }
 
   // A render that runs until the test ends it: `outcome` is what the render calls, `started` resolves when it starts
@@ -1025,18 +1033,43 @@ describe('a print page this instance cannot reach', { timeout: 180_000 }, () => 
   const READY_PAGE = '<!doctype html><html><body><main id="doc"></main><script>'
     + 'window.__youlearnExportRender = async (doc) => { document.getElementById("doc").textContent = doc.title; '
     + 'return { diagrams: 0, imagesFailed: 0 }; };</script></body></html>';
+  const PLAIN_ERROR = { headers: { 'content-type': 'text/html' }, body: 'error' };
+  // An error page as an edge in front of the print page sends it (ops I-3811): the headers that name the edge, one
+  // value with characters the leg line drops and longer than it keeps, a cookie, another header and a body, which
+  // never reach a log.
+  const EDGE_ERROR = {
+    headers: {
+      server: 'Vercel',
+      'x-vercel-id': 'iad1::fake-1766523415000-0a1b2c3d4e5f',
+      'x-vercel-mitigated': 'deny',
+      'x-vercel-cache': `MISS "<b>"; ${'x'.repeat(100)}`,
+      'content-type': 'text/html; charset=utf-8',
+      'set-cookie': 'edge_session=COOKIE-NOT-LOGGED',
+      'x-edge-note': 'HEADER-NOT-LOGGED',
+    },
+    body: '<!doctype html><title>Access denied</title><p>BODY-NOT-LOGGED</p>',
+  };
+  const NOT_LOGGED = /COOKIE-NOT-LOGGED|edge_session|HEADER-NOT-LOGGED|x-edge-note|BODY-NOT-LOGGED|Access denied/;
+  // The leg line of a print page that answered `status` with EDGE_ERROR: each value kept to [A-Za-z0-9:._-], then
+  // cut to 64 characters.
+  const edgeLeg = (status) => new RegExp(`^\\[EXPORT_LEG_FAILED\\] leg=http code=status_${status} origin=print\\.test:443 `
+    + 'ms=\\d+ server=Vercel x-vercel-id=iad1::fake-1766523415000-0a1b2c3d4e5f x-vercel-mitigated=deny '
+    + `x-vercel-cache=MISSb${'x'.repeat(64 - 'MISSb'.length)} content-type=texthtmlcharsetutf-8 `
+    + `body_bytes=${Buffer.byteLength(EDGE_ERROR.body)}$`);
   const guardLog = collectingLog();
   const servers = {};
   const ports = {};
   let leadsTo = 'page';
   let pageStatus = 200;
+  let errorPage = PLAIN_ERROR;
   let browser;
 
   before(async () => {
     const creds = makeSelfSignedP384Cert();
     const pq = { ...creds, minVersion: 'TLSv1.3', ecdhCurve: 'X25519MLKEM768' };
     servers.page = https.createServer(pq, (_req, res) => {
-      res.writeHead(pageStatus, { 'content-type': 'text/html' }).end(pageStatus === 200 ? READY_PAGE : 'error');
+      if (pageStatus === 200) return res.writeHead(200, { 'content-type': 'text/html' }).end(READY_PAGE);
+      return res.writeHead(pageStatus, errorPage.headers).end(errorPage.body);
     });
     // Takes the TLS handshake, then never answers the request.
     servers.stalled = https.createServer(pq, () => {});
@@ -1117,6 +1150,54 @@ describe('a print page this instance cannot reach', { timeout: 180_000 }, () => 
     assert.ok(failed.ms < LOAD_LIMIT_MS, `waited ${failed.ms} ms`);
     assert.ok(lines.some((l) => l.startsWith('[EXPORT_LEG_FAILED] leg=http code=status_500 origin=print.test:443 ms=')), lines.join('\n'));
     pageStatus = 200;
+  });
+
+  for (const status of [403, 429]) {
+    test(`a print page the edge refuses with ${status} is page_refused at once, the edge named on the leg line, and the instance restarts after it answers`, { timeout: 30_000 }, async () => {
+      leadsTo = 'page';
+      pageStatus = status;
+      errorPage = EDGE_ERROR;
+      const { log, lines } = collectingLog();
+      const app = await servedExportApp(renderer(log), { log });
+      try {
+        const started = Date.now();
+        const answer = await app.post();
+        assert.equal(answer.status, 500);
+        assert.deepEqual(await answer.json(), { success: false, error: 'Export failed', stage: 'load', code: 'page_refused' });
+        assert.ok(Date.now() - started < LOAD_LIMIT_MS, `waited ${Date.now() - started} ms`);
+        await app.restarted;
+        assert.deepEqual(app.restarts, [{ running: 0, finished: 1 }]);
+        assert.ok(lines.some((l) => edgeLeg(status).test(l)), lines.join('\n'));
+        assert.doesNotMatch(lines.join('\n'), NOT_LOGGED);
+      } finally {
+        app.close();
+        pageStatus = 200;
+        errorPage = PLAIN_ERROR;
+      }
+    });
+  }
+
+  test('a print page that answers 500 stays page_status, the edge named on the leg line, and the instance keeps taking exports', async () => {
+    leadsTo = 'page';
+    pageStatus = 500;
+    errorPage = EDGE_ERROR;
+    const { log, lines } = collectingLog();
+    const app = await servedExportApp(renderer(log), { log });
+    try {
+      const answer = await app.post();
+      assert.equal(answer.status, 500);
+      assert.deepEqual(await answer.json(), { success: false, error: 'Export failed', stage: 'load', code: 'page_status' });
+      assert.ok(lines.some((l) => edgeLeg(500).test(l)), lines.join('\n'));
+      assert.doesNotMatch(lines.join('\n'), NOT_LOGGED);
+      pageStatus = 200;
+      // A due restart answers every new export busy (503).
+      assert.equal((await app.post()).status, 200);
+      assert.deepEqual(app.restarts, []);
+    } finally {
+      app.close();
+      pageStatus = 200;
+      errorPage = PLAIN_ERROR;
+    }
   });
 
   test('a print page that never answers is unreachable at the load\'s limit, logged as the http leg', async () => {
