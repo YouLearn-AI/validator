@@ -98,7 +98,10 @@ describe('the wait for the print page\'s network', { timeout: 10_000 }, () => {
   // The server's start with a browser that is up at once, on a network where the first `lost` connections are never
   // answered: the lines it logged about the wait, the connections it tried and the server it ended with (null when it
   // never listened). `closeAfter`: the shutdown comes during that connection.
-  async function start({ lost = 0, address = FAKE_PUBLIC, closeAfter = Infinity, limitMs = 60_000 } = {}) {
+  async function start({
+    lost = 0, address = FAKE_PUBLIC, lookup = async () => [{ address, family: 4 }], closeAfter = Infinity,
+    limitMs = 60_000,
+  } = {}) {
     const lines = [];
     const push = (line) => lines.push(line);
     const log = { log: push, info: push, warn: push, error: push };
@@ -120,7 +123,7 @@ describe('the wait for the print page\'s network', { timeout: 10_000 }, () => {
       tag: 'EXPORT',
       name: 'Export renderer',
       network: () => egressGuard.waitForConnection(ORIGIN, {
-        lookup: async () => [{ address, family: 4 }],
+        lookup,
         connect,
         log,
         closing,
@@ -158,6 +161,16 @@ describe('the wait for the print page\'s network', { timeout: 10_000 }, () => {
     assert.match(
       waited.join('\n'),
       new RegExp(`^\\[EXPORT\\] network not ready, gave up waiting ms=\\d+ tries=${sockets.length} leg=connect code=timeout$`),
+    );
+  });
+
+  test('a lookup that never answers is given up when the limit is reached', async () => {
+    const { server, sockets, waited } = await start({ lookup: () => new Promise(() => {}), limitMs: 100 });
+    assert.equal(await health(server), 200);
+    assert.equal(sockets.length, 0);
+    assert.match(
+      waited.join('\n'),
+      /^\[EXPORT\] network not ready, gave up waiting ms=\d+ tries=1 leg=dns code=timeout$/,
     );
   });
 

@@ -79,10 +79,11 @@ const PROXY_CONNECT_TIMEOUT_MS = 15_000;
 const STRICT_TLS_HELLO_TIMEOUT_MS = 5_000;
 // The limits of waitForConnection (ops I-3811). A new instance with a fixed egress address had no network for its first
 // 7 to 15 s (10 of 12 starts, 2026-12-24), and a SYN lost in that time is sent again only 1, 3, 7 and 15 s after the
-// first: short tries find the network about a second after it comes. A lookup keeps PROXY_LOOKUP_TIMEOUT_MS: the
-// resolver retries by itself, and one given up early would still hold a thread of the pool that Chromium's launch
-// shares. No try starts after WAIT_LIMIT_MS, so a wait ends within 12 s of it: far under the 240 s Cloud Run gives an
-// instance to open its port, and with time left for an export whose caller waits 115 s.
+// first: short tries find the network about a second after it comes. A lookup keeps PROXY_LOOKUP_TIMEOUT_MS, or what is
+// left of the limit: the resolver retries by itself, and one given up early would still hold a thread of the pool that
+// Chromium's launch shares. No try starts after WAIT_LIMIT_MS, and the last one's connection and pause end within 2 s
+// of it: far under the 240 s Cloud Run gives an instance to open its port, and with time left for an export whose
+// caller waits 115 s.
 const WAIT_TRY_TIMEOUT_MS = 1_000;
 const WAIT_PAUSE_MS = 250;
 const WAIT_LIMIT_MS = 60_000;
@@ -342,15 +343,18 @@ export async function waitForConnection({ host, port }, {
 }) {
   const deps = {
     lookup, connect, log: { warn() {} }, logHosts: false, trusted: trustedOriginKeys(trusted),
-    lookupTimeoutMs: PROXY_LOOKUP_TIMEOUT_MS, connectTimeoutMs: tryTimeoutMs,
+    connectTimeoutMs: tryTimeoutMs,
   };
   const started = Date.now();
+  let left = limitMs;
   let tries = 0;
   let failed;
   do {
     tries += 1;
     try {
-      const socket = await connectChecked(host, port, deps);
+      const socket = await connectChecked(host, port, {
+        ...deps, lookupTimeoutMs: Math.min(PROXY_LOOKUP_TIMEOUT_MS, left),
+      });
       socket.destroy();
       log.log(`[${tag}] network ready ms=${Date.now() - started} tries=${tries}`);
       return;
@@ -358,7 +362,8 @@ export async function waitForConnection({ host, port }, {
       failed = error;
     }
     await pause(pauseMs);
-  } while (!closing() && Date.now() - started < limitMs);
+    left = limitMs - (Date.now() - started);
+  } while (!closing() && left > 0);
   log.warn(`[${tag}] network not ready, gave up waiting ms=${Date.now() - started} tries=${tries} leg=${failed.leg} `
     + `code=${failed.code}`);
 }
