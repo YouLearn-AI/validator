@@ -22,9 +22,9 @@
 //
 // A print page this instance cannot get fails the render at once, not after the page load's 30 s (ops I-3811): the
 // guard could not get there (its answer names the leg in EGRESS_FAILED_HEADER, and it logs that leg), the
-// connection broke under the request, or no answer came before the load's limit: code unreachable. An answer of 403
-// or 429, an edge in front of the web app refusing this instance: code page_refused. On either, the instance
-// restarts (export-app.mjs). Any other answer that is not 200: code page_status. The renderer logs the legs the
+// connection broke under the request, or no answer came before the load's limit: code unreachable, on which the
+// instance restarts (export-app.mjs). An answer of 403 or 429, an edge in front of the web app refusing the request:
+// code page_refused. Any other answer that is not 200: code page_status. The renderer logs the legs the
 // guard cannot see: [EXPORT_LEG_FAILED] leg=http code=<timeout|failed|status_N> origin=<host:port> ms=<n>, and after
 // an answer's status, the headers that name the edge that sent it and its body's length (edgeFields).
 
@@ -176,11 +176,8 @@ export class ExportFailed extends Error {
 export const PRINT_PAGE_UNREACHABLE = 'unreachable';
 export const PRINT_PAGE_REFUSED = 'page_refused';
 export const PRINT_PAGE_STATUS = 'page_status';
-// The codes on which this instance cannot get the print page while a fresh one can: it restarts (export-app.mjs).
-export const PRINT_PAGE_OUT_OF_REACH = Object.freeze([PRINT_PAGE_UNREACHABLE, PRINT_PAGE_REFUSED]);
-// The print page's statuses that are an edge in front of the web app refusing this instance (ops I-3811): 403, which
-// one instance got on 5 exports in a row while the web app logged none of them and a new instance printed, and 429,
-// the edge's rate answer.
+// The print page's statuses that are an edge in front of the web app refusing the request (ops I-3811): 403, which is
+// how Vercel's DDoS guard answers with a challenge (x-vercel-mitigated: challenge), and 429, the edge's rate answer.
 const REFUSED_STATUSES = new Set([403, 429]);
 // The response headers that name the edge that answered the print page and what it did. Each value loses every
 // character EDGE_VALUE_DROPPED matches and is cut to EDGE_VALUE_MAX; no other header (a cookie), and of the body
