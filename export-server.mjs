@@ -10,8 +10,13 @@
 // through without its address check, by its exact host and port; every other loopback or private address stays
 // refused. The guard runs HTTPS-only here: public addresses on port 443 and nothing else (export-renderer.mjs
 // says what the page may request). RENDER_API_KEY: the key the backend sends, always required.
+//
+// The port opens once Chromium is up and a connection to the print page's host has opened, or the wait for one has
+// run out (egress-guard.mjs waitForConnection, ops I-3811): the service with a fixed egress address starts before its
+// network does, and an export it took then would fail as unreachable.
 import { GuardedBrowser } from './guarded-browser.mjs';
 import { listenWhenReady } from './check-app.mjs';
+import { waitForConnection } from './egress-guard.mjs';
 import { listenAddress } from './listen-address.mjs';
 import { createExportApp, UNREACHABLE_EXPORTS_BEFORE_RESTART } from './export-app.mjs';
 import { WordConverter } from './export-docx.mjs';
@@ -58,9 +63,8 @@ const maxConcurrency = parseMaxConcurrency(
   { tag: 'EXPORT' },
 );
 const word = new WordConverter({ maxIdleWorkers: maxConcurrency });
-// An instance that cannot reach the print page, or that an edge in front of it refuses, fails every export it gets
-// while a fresh one works (ops I-3811): it takes no new export, and once the ones still running have answered, it
-// exits and Cloud Run starts another.
+// An instance that cannot reach the print page fails every export it gets while a fresh one works (ops I-3811): it
+// takes no new export, and once the ones still running have answered, it exits and Cloud Run starts another.
 const app = createExportApp({
   render: origin?.reachable
     ? createExportRenderer(browser, { printUrl, word, options: { maxConcurrency } })
@@ -69,7 +73,7 @@ const app = createExportApp({
     },
   restart: ({ running }) => {
     // eslint-disable-next-line no-console
-    console.error('[EXPORT] restarting the instance: the print page was unreachable or refused for '
+    console.error('[EXPORT] restarting the instance: the print page was unreachable for '
       + `${UNREACHABLE_EXPORTS_BEFORE_RESTART} export(s) in a row; still running=${running}`);
     process.exit(1);
   },
@@ -78,6 +82,10 @@ const app = createExportApp({
 let closing = false;
 const listening = listenWhenReady(app, browser, {
   ...listenAddress(), closing: () => closing, tag: 'EXPORT', name: 'Export renderer',
+  // A print page the guard would refuse is never connected to: every export answers unconfigured.
+  network: origin?.reachable
+    ? () => waitForConnection(origin, { trusted: guard.trusted, tag: 'EXPORT', closing: () => closing })
+    : undefined,
 });
 
 const shutdown = async () => {

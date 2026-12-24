@@ -67,18 +67,22 @@ export function createCheckApp({ checkLayout, key = process.env.RENDER_API_KEY |
  * ran with no CPU once the backend's GET /health pre-warm was answered, and never got ready (I-610, 22:19Z and
  * 23:09Z on 2026-10-24). Launched first, Chromium is up before the first request, the pre-warm included.
  * A launch that fails still opens the port (the first check launches again); one that never gets ready does not,
- * since the GuardedBrowser's onStuckLaunch ends the process.
+ * since the GuardedBrowser's onStuckLaunch ends the process. `network`, when given, is a wait that runs beside the
+ * launch and ends before the port opens (the export renderer's, egress-guard.mjs waitForConnection).
  * @param {import('express').Express} app
  * @param {import('./guarded-browser.mjs').GuardedBrowser} browser
- * @param {{ port?: number|string, host?: string, log?: Console, closing?: () => boolean, tag?: string, name?: string }} [options]
+ * @param {{ port?: number|string, host?: string, log?: Console, closing?: () => boolean, tag?: string, name?: string,
+ *   network?: () => Promise<void> }} [options]
  *   tag and name: the service's log tag and name (the export renderer, export-server.mjs, starts the same way)
  * @returns {Promise<import('node:http').Server|null>} the listening server, or null when the launch got stuck or
  *   the process is shutting down
  */
 export async function listenWhenReady(app, browser, {
   port, host, log = console, closing = () => false, tag = 'CHECK_LAYOUT', name = 'Layout checker',
+  network = async () => {},
 } = {}) {
   const t0 = Date.now();
+  const networkWaited = network();
   try {
     await browser.browser();
     log.log(`[${tag}] browser ready ms=${Date.now() - t0}`);
@@ -86,7 +90,8 @@ export async function listenWhenReady(app, browser, {
     log.error(`[${tag}] browser start failed code=${errorCode(error)}`);
     if (browser.stuck) return null;
   }
-  // Shutting down while Chromium started (SIGTERM): the port never opens.
+  await networkWaited;
+  // Shutting down while Chromium started or the network was waited for (SIGTERM): the port never opens.
   if (closing()) return null;
   return new Promise((resolve, reject) => {
     // Express 5 passes a listen error (a port in use) to this callback.

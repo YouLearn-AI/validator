@@ -1153,7 +1153,7 @@ describe('a print page this instance cannot reach', { timeout: 180_000 }, () => 
   });
 
   for (const status of [403, 429]) {
-    test(`a print page the edge refuses with ${status} is page_refused at once, the edge named on the leg line, and the instance restarts after it answers`, { timeout: 30_000 }, async () => {
+    test(`a print page the edge refuses with ${status} is page_refused at once, the edge named on the leg line, and the instance keeps taking exports`, { timeout: 30_000 }, async () => {
       leadsTo = 'page';
       pageStatus = status;
       errorPage = EDGE_ERROR;
@@ -1165,10 +1165,12 @@ describe('a print page this instance cannot reach', { timeout: 180_000 }, () => 
         assert.equal(answer.status, 500);
         assert.deepEqual(await answer.json(), { success: false, error: 'Export failed', stage: 'load', code: 'page_refused' });
         assert.ok(Date.now() - started < LOAD_LIMIT_MS, `waited ${Date.now() - started} ms`);
-        await app.restarted;
-        assert.deepEqual(app.restarts, [{ running: 0, finished: 1 }]);
         assert.ok(lines.some((l) => edgeLeg(status).test(l)), lines.join('\n'));
         assert.doesNotMatch(lines.join('\n'), NOT_LOGGED);
+        pageStatus = 200;
+        // A due restart answers every new export busy (503).
+        assert.equal((await app.post()).status, 200);
+        assert.deepEqual(app.restarts, []);
       } finally {
         app.close();
         pageStatus = 200;
