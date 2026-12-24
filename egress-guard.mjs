@@ -39,6 +39,7 @@
 import dns from 'node:dns/promises';
 import http from 'node:http';
 import net from 'node:net';
+import { setTimeout as pause } from 'node:timers/promises';
 import ipaddr from 'ipaddr.js';
 import {
   inspectServerHandshake,
@@ -76,6 +77,15 @@ const HTTPS_PORT = 443;
 const PROXY_LOOKUP_TIMEOUT_MS = 10_000;
 const PROXY_CONNECT_TIMEOUT_MS = 15_000;
 const STRICT_TLS_HELLO_TIMEOUT_MS = 5_000;
+// The limits of waitForConnection (ops I-3811). A new instance with a fixed egress address had no network for its first
+// 7 to 15 s (10 of 12 starts, 2026-12-24), and a SYN lost in that time is sent again only 1, 3, 7 and 15 s after the
+// first: short tries find the network about a second after it comes. A lookup keeps PROXY_LOOKUP_TIMEOUT_MS: the
+// resolver retries by itself, and one given up early would still hold a thread of the pool that Chromium's launch
+// shares. No try starts after WAIT_LIMIT_MS, so a wait ends within 12 s of it: far under the 240 s Cloud Run gives an
+// instance to open its port, and with time left for an export whose caller waits 115 s.
+const WAIT_TRY_TIMEOUT_MS = 1_000;
+const WAIT_PAUSE_MS = 250;
+const WAIT_LIMIT_MS = 60_000;
 // The header on the proxy's own failure answers: the leg that failed (dns, connect).
 export const EGRESS_FAILED_HEADER = 'x-egress-failed';
 // An alert record: a 5-byte record header, then the alert's level and description.
@@ -314,6 +324,43 @@ async function connectChecked(host, port, {
   }
   socket.setTimeout(PROXY_SOCKET_IDLE_MS, () => socket.destroy());
   return socket;
+}
+
+/**
+ * Waits until a connection to `host`:`port` opens, in short tries on connectChecked: the addresses the proxy would
+ * connect to, checked the same way, and nothing sent. Returns when one opened, when the limit passed or when
+ * `closing()` says the process is shutting down, and logs one line, the last failed leg on it when none opened. The
+ * tries themselves log nothing.
+ * @param {{ host: string, port: number }} origin one of the service's own origins, never a page's
+ * @param {{ lookup?: Function, connect?: Function, trusted?: Iterable<{ host: string, port: number }>, log?: Console,
+ *   tag: string, closing?: () => boolean, tryTimeoutMs?: number, pauseMs?: number, limitMs?: number }} options
+ *   lookup, connect, trusted: as startEgressProxy's. tag: the service's log tag.
+ */
+export async function waitForConnection({ host, port }, {
+  lookup = defaultLookup, connect = defaultConnect, trusted = [], log = console, tag, closing = () => false,
+  tryTimeoutMs = WAIT_TRY_TIMEOUT_MS, pauseMs = WAIT_PAUSE_MS, limitMs = WAIT_LIMIT_MS,
+}) {
+  const deps = {
+    lookup, connect, log: { warn() {} }, logHosts: false, trusted: trustedOriginKeys(trusted),
+    lookupTimeoutMs: PROXY_LOOKUP_TIMEOUT_MS, connectTimeoutMs: tryTimeoutMs,
+  };
+  const started = Date.now();
+  let tries = 0;
+  let failed;
+  do {
+    tries += 1;
+    try {
+      const socket = await connectChecked(host, port, deps);
+      socket.destroy();
+      log.log(`[${tag}] network ready ms=${Date.now() - started} tries=${tries}`);
+      return;
+    } catch (error) {
+      failed = error;
+    }
+    await pause(pauseMs);
+  } while (!closing() && Date.now() - started < limitMs);
+  log.warn(`[${tag}] network not ready, gave up waiting ms=${Date.now() - started} tries=${tries} leg=${failed.leg} `
+    + `code=${failed.code}`);
 }
 
 function parseConnectTarget(target) {
