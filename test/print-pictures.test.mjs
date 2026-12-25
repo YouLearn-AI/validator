@@ -29,14 +29,14 @@ function pngChunk(type, data) {
   return chunk;
 }
 
-/** A PNG whose top half is `top` and bottom half `bottom` (RGB). */
+/** A PNG whose top half is `top` and bottom half `bottom`, both RGB or both RGBA. */
 function twoColorPng(width, height, top, bottom) {
-  const row = (color) => Buffer.concat([Buffer.from([0]), Buffer.alloc(width * 3, Buffer.from(color))]);
+  const row = (color) => Buffer.concat([Buffer.from([0]), Buffer.alloc(width * color.length, Buffer.from(color))]);
   const rows = [row(top), row(bottom)];
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width, 0);
   header.writeUInt32BE(height, 4);
-  header.set([8, 2, 0, 0, 0], 8);
+  header.set([8, top.length === 4 ? 6 : 2, 0, 0, 0], 8);
   const pixels = Buffer.concat(Array.from({ length: height }, (_, y) => rows[y < height / 2 ? 0 : 1]));
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -48,6 +48,7 @@ const PICTURES = {
   '/large.png': { type: 'image/png', body: twoColorPng(2400, 1600, RED, BLUE) },
   '/small.png': { type: 'image/png', body: twoColorPng(500, 200, RED, BLUE) },
   '/tall.png': { type: 'image/png', body: twoColorPng(1720, 6000, RED, BLUE) },
+  '/clear.png': { type: 'image/png', body: twoColorPng(2400, 1600, [0, 0, 0, 0], [...BLUE, 255]) },
   '/lines.svg': {
     type: 'image/svg+xml',
     body: '<svg xmlns="http://www.w3.org/2000/svg" width="3000" height="1500"><path d="M0 0L3000 1500" stroke="#000" stroke-width="20"/></svg>',
@@ -130,6 +131,13 @@ describe('the pictures of an exported PDF', { timeout: 120_000 }, () => {
     const tall = (await pdfPictures(file)).get('860x3000');
     assert.ok(tall, 'the picture at twice 430 x 1500');
     assert.ok(near(tall.top, RED) && near(tall.bottom, BLUE), JSON.stringify(tall));
+  });
+
+  test('a transparent picture keeps the background it stands on', async () => {
+    const { file } = await print('<div style="background:rgb(255,220,100)">'
+      + '<img src="/clear.png" width="300" style="background:rgba(0,0,0,.2)"></div>');
+    const clear = (await pdfPictures(file)).get('600x400');
+    assert.ok(near(clear.top, [204, 176, 80]) && near(clear.bottom, BLUE), JSON.stringify(clear));
   });
 
   test('an SVG stays lines, one behind a redirect too', async () => {

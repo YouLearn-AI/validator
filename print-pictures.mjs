@@ -3,8 +3,8 @@
 // Chromium puts every pixel of a picture in the PDF, however small it prints, and stores a PNG or WebP one without
 // loss, so a page with dozens of photos from the web can make a file larger than Cloud Run sends in one answer
 // (32 MiB). So before the page prints, each picture with more pixels than `scale` times its printed size is drawn at
-// that size on a white layer over the page and captured as a JPEG, and the capture takes its place. The layer is a
-// canvas drawn from the picture the page already holds: nothing is fetched again, and no picture is decoded outside
+// that size on a layer over the page and captured as a JPEG, and the capture takes its place. The layer is a canvas
+// drawn from the picture the page already holds: nothing is fetched again, and no picture is decoded outside
 // the sandbox. The canvas itself can't be read (the picture is another site's), so the renderer captures the screen.
 //
 // Left as they are: a picture within that size, an SVG (it prints as lines, sharp at any size), the page's own
@@ -62,16 +62,23 @@ function markLargePictures({ from, scale, maxSide, vectors }) {
 // Runs in the page: shows the picture on the layer, as large as fits the window, and answers the clip that captures
 // it at its full size.
 function showPicture({ index, width, height }) {
+  const image = document.querySelector(`[data-print-picture="${index}"]`);
   const fit = Math.min(1, window.innerWidth / width, window.innerHeight / height);
+  // What shows through a transparent picture: the background colors of the picture and of all it stands in.
+  const behind = [];
+  for (let element = image; element; element = element.parentElement) {
+    const { backgroundColor } = getComputedStyle(element);
+    behind.push(`linear-gradient(${backgroundColor},${backgroundColor})`);
+  }
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
   canvas.dataset.printPictureLayer = '';
   canvas.style.cssText = `position:fixed;left:0;top:0;width:${width * fit}px;height:${height * fit}px;`
-    + 'max-width:none;max-height:none;background:#fff;z-index:2147483647';
+    + `max-width:none;max-height:none;background:${behind.join(',')},#fff;z-index:2147483647`;
   const context = canvas.getContext('2d');
   context.imageSmoothingQuality = 'high';
-  context.drawImage(document.querySelector(`[data-print-picture="${index}"]`), 0, 0, width, height);
+  context.drawImage(image, 0, 0, width, height);
   document.body.append(canvas);
   return { x: window.scrollX, y: window.scrollY, width: width * fit, height: height * fit, scale: 1 / fit };
 }
