@@ -115,6 +115,14 @@ describe('the pictures of an exported PDF', { timeout: 120_000 }, () => {
     title: 'Pictures', language: 'en', outputs: [{ kind: 'summary', title: null, chunks: [{ type: 'response', content: html }] }],
   });
 
+  /** A page that shows `html`, its pictures loaded. */
+  const showing = async (context, html) => {
+    const page = await context.newPage();
+    await page.goto(printUrl);
+    await page.evaluate((content) => window.__youlearnExportRender({ outputs: [{ chunks: [{ content }] }] }), html);
+    return page;
+  };
+
   test('a large picture goes in at twice its printed size, whole, and is fetched once', async () => {
     requested.length = 0;
     const { file } = await print('<img src="/large.png" width="300"><img src="/small.png" width="300">');
@@ -141,20 +149,26 @@ describe('the pictures of an exported PDF', { timeout: 120_000 }, () => {
   });
 
   test('an SVG stays lines, one behind a redirect too', async () => {
-    const { file } = await print('<img src="/lines.svg" width="300"><img src="/moved.svg" width="300">');
+    const { file } = await print('<img src="/lines.svg" width="300"><img src="/moved.svg#part" width="300">');
     assert.equal((await pdfPictures(file)).size, 0);
     assert.match(lines.findLast((line) => line.startsWith('[EXPORT] ok')), / pictures_fitted=0 pictures_kept=0$/);
+  });
+
+  test('a picture with a side too long to capture is counted as kept', async () => {
+    const context = await browser.newContext({ viewport: { width: 688, height: 1000 } });
+    try {
+      const page = await showing(context, '<img src="/large.png" width="300"><img src="/tall.png" width="300">');
+      const fitted = await fitPictures(page, { vectors: new Set(), options: { maxSide: 1000 } });
+      assert.deepEqual(fitted, { fitted: 1, kept: 1 });
+    } finally {
+      await context.close();
+    }
   });
 
   test('a picture that can\'t be captured prints as it was, its layer gone, and the next one is still fitted', async () => {
     const context = await browser.newContext({ viewport: { width: 688, height: 1000 } });
     try {
-      const page = await context.newPage();
-      await page.goto(printUrl);
-      await page.evaluate(async () => {
-        document.body.innerHTML = '<img src="/large.png" width="300"><img src="/tall.png" width="300">';
-        await Promise.all([...document.images].map((image) => image.decode()));
-      });
+      const page = await showing(context, '<img src="/large.png" width="300"><img src="/tall.png" width="300">');
       const devtools = await context.newCDPSession(page);
       const send = devtools.send.bind(devtools);
       let captures = 0;

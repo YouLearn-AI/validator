@@ -20,11 +20,11 @@ export const PRINT_PICTURES = Object.freeze({
 
 const SVG_TYPE = /^image\/svg\+xml\b/i;
 
-/** The address a picture was asked for at, before any redirect: what its element's currentSrc says. */
+/** The address a picture was asked for at, before any redirect and with no #fragment: its element's currentSrc. */
 function askedUrl(request) {
   let first = request;
   while (first.redirectedFrom()) first = first.redirectedFrom();
-  return first.url();
+  return first.url().split('#', 1)[0];
 }
 
 /** Watches the pictures `page` loads from now on; the set it returns fills with the addresses of the SVG ones. */
@@ -38,12 +38,12 @@ export function watchVectorPictures(page) {
 
 // Runs in the page: numbers each large picture not numbered yet, from `from`, and answers [{ index, width, height }],
 // the size to capture it at.
-function markLargePictures({ from, scale, maxSide, vectors }) {
+function markLargePictures({ from, scale, vectors }) {
   const asLines = new Set(vectors);
   const large = [];
   for (const image of document.images) {
     if (image.dataset.printPicture || !image.complete) continue;
-    if (!/^https?:/.test(image.currentSrc) || asLines.has(image.currentSrc)) continue;
+    if (!/^https?:/.test(image.currentSrc) || asLines.has(image.currentSrc.split('#', 1)[0])) continue;
     const { naturalWidth, naturalHeight } = image;
     const printed = image.getBoundingClientRect();
     if (!naturalWidth || !naturalHeight || !printed.width || !printed.height) continue;
@@ -51,7 +51,6 @@ function markLargePictures({ from, scale, maxSide, vectors }) {
     if (share >= 1) continue;
     const width = Math.ceil(naturalWidth * share);
     const height = Math.ceil(naturalHeight * share);
-    if (width > maxSide || height > maxSide) continue;
     const index = from + large.length;
     image.dataset.printPicture = String(index);
     large.push({ index, width, height });
@@ -110,7 +109,7 @@ function removeLayer() {
  */
 export async function fitPictures(page, { vectors, options = {} }) {
   const { scale, jpegQuality, maxSide } = { ...PRINT_PICTURES, ...options };
-  const markFrom = (from) => page.evaluate(markLargePictures, { from, scale, maxSide, vectors: [...vectors] });
+  const markFrom = (from) => page.evaluate(markLargePictures, { from, scale, vectors: [...vectors] });
   let kept = 0;
   let marked = 0;
   let large = await markFrom(marked);
@@ -118,6 +117,10 @@ export async function fitPictures(page, { vectors, options = {} }) {
   const devtools = await page.context().newCDPSession(page);
   while (large.length > 0) {
     for (const picture of large) {
+      if (Math.max(picture.width, picture.height) > maxSide) {
+        kept += 1;
+        continue;
+      }
       try {
         const clip = await page.evaluate(showPicture, picture);
         const { data } = await devtools.send('Page.captureScreenshot', {
