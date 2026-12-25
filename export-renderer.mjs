@@ -6,7 +6,8 @@
 //   2. The renderer calls it with the outputs. It draws them with the same components the chat uses (Markdown,
 //      math, diagrams, images, right-to-left text), waits for its fonts, images and diagrams, and resolves with
 //      { diagrams, imagesFailed } (counts), or rejects.
-//   3. The renderer prints the page to an A4 PDF, or reads the drawn page into a Word file (export-docx.mjs).
+//   3. The renderer prints the page to an A4 PDF, its large pictures first put at the size they print
+//      (print-pictures.mjs), or reads the drawn page into a Word file (export-docx.mjs).
 // The viewport is the A4 page's printable width, so what the page lays out on screen is what prints.
 //
 // What the page may reach is only what a print needs. In the browser (exportRequestAllowed): any request to the
@@ -37,6 +38,7 @@ import { errorCode } from './request-errors.mjs';
 import {
   DOCX_TYPE, WORD_LIMITS, WordFailed, wordPictures, wordSource,
 } from './export-docx.mjs';
+import { fitPictures, watchVectorPictures } from './print-pictures.mjs';
 
 // The files a render makes, by format: what it answers and its type.
 export const EXPORT_FORMATS = Object.freeze({
@@ -66,8 +68,9 @@ export const EXPORT_DEFAULTS = Object.freeze({
   // The whole teardown after a render or its deadline: close the context, else reset the browser. deadlineMs +
   // teardownMs + a reset (at most 15 s, guarded-browser.mjs) stays under the service's 120 s request timeout.
   teardownMs: 15_000,
-  // A file larger than this is refused: the backend holds it in memory to send it on.
-  maxBytes: 60_000_000,
+  // A file larger than this is refused: Cloud Run sends no answer over 32 MiB, and one over that would log ok here
+  // and still not arrive (ops I-3878).
+  maxBytes: 31 * 1024 * 1024,
   maxConcurrency: 1,
   assetCacheMaxBytes: 64 * 1024 * 1024,
   assetCacheMaxEntries: 256,
@@ -560,6 +563,7 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
           return route.fulfill({ response }).catch(() => {});
         });
         const page = await context.newPage();
+        const vectors = watchVectorPictures(page);
         // The page is drawn as it prints, from the start: its print styles apply while it draws (every tab's panel
         // shown, so a chart in one has a width to draw at; a tab strip left out), and the Word file reads the same
         // page the PDF prints.
@@ -596,12 +600,17 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
         if (!drawn || !isCount(drawn.diagrams) || !isCount(drawn.imagesFailed)) {
           throw new ExportFailed('draw', 'bad_answer');
         }
+        let pictures = null;
+        if (format === 'pdf') {
+          stage = 'pictures';
+          pictures = await fitPictures(page, { vectors });
+        }
         stage = format === 'docx' ? 'word' : 'print';
         const made = format === 'docx'
           ? await wordFile(page, language, () => (ended ? 0 : deadlineAt - Date.now()), wordAbort.signal)
           : { file: await printPdf(page), left: 0 };
         if (made.file.length > o.maxBytes) throw new ExportFailed(stage, 'too_large');
-        return { file: made.file, diagrams: drawn.diagrams, imagesFailed: drawn.imagesFailed + made.left };
+        return { file: made.file, diagrams: drawn.diagrams, imagesFailed: drawn.imagesFailed + made.left, pictures };
       })();
       work.catch(() => {});
       const result = await Promise.race([work, expired]);
@@ -609,7 +618,8 @@ export function createExportRenderer(guardedBrowser, { printUrl, word = null, op
       const ms = Date.now() - t0;
       log.info(`[EXPORT] ok format=${format} outputs=${doc.outputs.length} diagrams=${result.diagrams} `
         + `images_failed=${result.imagesFailed} blocked=${blocked} bytes=${result.file.length} warm=${warm} `
-        + `cache_hits=${cacheHits} ms=${ms}`);
+        + `cache_hits=${cacheHits} ms=${ms}`
+        + (result.pictures ? ` pictures_fitted=${result.pictures.fitted} pictures_kept=${result.pictures.kept}` : ''));
       return { ...result, blocked, ms, warm, cacheHits };
     } catch (error) {
       if (error instanceof ExportTimeout) {
