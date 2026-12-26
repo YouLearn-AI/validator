@@ -3,7 +3,8 @@
 // A port of the apps' shared math scan: frontend packages/libs/utils/src/lib/markdown/tokenizer.ts
 // (collectCodeRanges, findClosingDelimiter, isValidMathStructure, tryMatchMath and the math loop of
 // tokenizeContent) and patterns.ts (BLOCK_ENVIRONMENTS, INLINE_ENVIRONMENTS, buildMathDelimiters, SOURCE_PATTERN),
-// as of frontend commit 6637ffad4b (both files last changed in d74396c6be). Both apps call it with
+// as of frontend commit 6637ffad4b (both files last changed in d74396c6be), and SOURCE_PATTERN as of frontend PR 3756
+// (ops I-497): a citation's label holds no 【 and no line feed. Both apps call it with
 // singleDollarMath false (apps/web-app/components/global/markdown.tsx:1283, apps/mobile-app/components/ui/
 // markdown.tsx:1359), so a single $ is never math there. Change this file when those change, and move the pin in
 // test/fixtures/frontend-math.json (the frontend commit, the two files and the lists) with it: the hub monitor's sweep
@@ -50,7 +51,7 @@ const ESCAPED_AFTER_BACKSLASH = new Set("{}[]()|*\\$&#%_^~'`,;!><");
 
 // The apps' citation pattern (patterns.ts), kept for the test that compares citationEnd with it; never run here.
 export const SOURCE_PATTERN =
-  /【([^,】]+?)(?:,\s*type:\s*([^,】]+))?(?:,\s*bbox:\s*(?:"([^"]+)"|([-\d.,\s]+)))?(?:,\s*source:\s*(?:"([^"]+)"|([^】]+)))?\s*】/g;
+  /【([^,【】\n]+?)(?:,\s*type:\s*([^,】]+))?(?:,\s*bbox:\s*(?:"([^"]+)"|([-\d.,\s]+)))?(?:,\s*source:\s*(?:"([^"]+)"|([^】]+)))?\s*】/g;
 const SOURCE_OPEN = "【";
 const SOURCE_CLOSE = "】";
 
@@ -204,17 +205,19 @@ class CitationIndex {
     this.text = text;
     this.open = new Int32Array(n + 1); // the next 【
     this.stop = new Int32Array(n + 1); // the next , or 】
+    this.cut = new Int32Array(n + 1); // the next 【 or line feed, which a label never holds
     this.close = new Int32Array(n + 1); // the next 】
     this.quote = new Int32Array(n + 1); // the next "
     this.solid = new Int32Array(n + 1); // the next character that is not whitespace
     this.notNumber = new Int32Array(n + 1); // the next character outside [-\d.,\s]
     this.lastSolid = new Int32Array(n + 1); // the last character before that is not whitespace, or -1
-    this.open[n] = this.stop[n] = this.close[n] = this.quote[n] = this.solid[n] = this.notNumber[n] = n;
+    this.open[n] = this.stop[n] = this.cut[n] = this.close[n] = this.quote[n] = this.solid[n] = this.notNumber[n] = n;
     for (let i = n - 1; i >= 0; i--) {
       const char = text[i];
       const code = text.charCodeAt(i);
       this.open[i] = char === SOURCE_OPEN ? i : this.open[i + 1];
       this.stop[i] = char === "," || char === SOURCE_CLOSE ? i : this.stop[i + 1];
+      this.cut[i] = char === SOURCE_OPEN || char === "\n" ? i : this.cut[i + 1];
       this.close[i] = char === SOURCE_CLOSE ? i : this.close[i + 1];
       this.quote[i] = char === '"' ? i : this.quote[i + 1];
       this.solid[i] = isSpace(code) ? this.solid[i + 1] : i;
@@ -231,13 +234,14 @@ class CitationIndex {
 /**
  * Where SOURCE_PATTERN's match starting at `start` ends when run on text[0, limit), or -1 when it has none there.
  * The pattern is 【 label (, type: t)? (, bbox: b)? (, source: s)? \s* 】, tried as a backtracking engine tries it:
- * the label is lazy but holds no comma, so it ends at the first , or 】; each optional field is tried present first;
- * a quoted value before an unquoted one; and an unquoted value from its longest. The first way that reaches the
- * final 】 wins. Each field's value can end only where the field after it, or the closing 】, can start, so each
- * field has at most two ends worth trying, and the index finds each in constant time.
+ * the label is lazy but holds no comma, 【 or line feed, so it ends at the first , or 】, or at a line feed with only
+ * white space between it and the 】; each optional field is tried present first; a quoted value before an unquoted
+ * one; and an unquoted value from its longest. The first way that reaches the final 】 wins. Each field's value can
+ * end only where the field after it, or the closing 】, can start, so each field has at most two ends worth trying,
+ * and the index finds each in constant time.
  * @param {CitationIndex} index
  */
-function citationEnd({ text, stop, close, quote, solid, notNumber, lastSolid }, start, limit) {
+function citationEnd({ text, stop, cut, close, quote, solid, notNumber, lastSolid }, start, limit) {
   const next = (array, i) => (i >= limit ? limit : Math.min(array[i], limit));
   const at = (i) => (i < limit ? text[i] : "");
   // \s* 】 from v.
@@ -301,6 +305,8 @@ function citationEnd({ text, stop, close, quote, solid, notNumber, lastSolid }, 
 
   const labelEnd = next(stop, start + 1);
   if (labelEnd <= start + 1 || labelEnd >= limit) return -1;
+  const labelCut = next(cut, start + 1);
+  if (labelCut < labelEnd) return labelCut > start + 1 ? closes(labelCut) : -1;
   if (text[labelEnd] === SOURCE_CLOSE) return labelEnd + 1;
   const end = type(labelEnd);
   return end !== -1 ? end : afterType(labelEnd);
