@@ -157,9 +157,10 @@ describe('citations, as the apps read them (I-1237)', () => {
     };
     const pick = (list) => list[random(list.length)];
     const noise = ['', ' ', '\n', '】', ',', '"', '【', 'a', '1', '-', '.', ':', '　'];
+    const labels = ['1', 'a b', ' ', '', 'x【', '"', '1 ', 'x\ny', '1\n'];
     const values = ['', ' ', '  ', '1', '1, 2', '1.5,-2 ', ' , ', '"a"', '"a】b"', '"', '""', 'a】', 'x,y', ' \n', ', source: s'];
     const citation = () => {
-      let text = `【${pick(['1', 'a b', ' ', '', 'x【', '"', '1 '])}`;
+      let text = `【${pick(labels)}`;
       for (let i = random(4); i > 0; i--) {
         text += pick([', type:', ', bbox:', ', source:', ',type:', ', bbox :', ',']) + pick(values);
       }
@@ -189,6 +190,11 @@ describe('citations, as the apps read them (I-1237)', () => {
     assert.deepEqual(validateLatex('As 【3, source: "Use $$ for math"】 says.').errors, []);
     assert.deepEqual(validateLatex('【3, source: "$x^2$ and \\begin{cases}"】').errors, []);
     assert.deepEqual(types('Use $$ here 【3, source: "x"】.'), ['unclosed']);
+  });
+
+  test('math after a citation the model never closed is checked, since the apps show it (ops I-497)', () => {
+    assert.deepEqual(types('【source_id="abc"]\n\nSo $x^2$ grows.【1】'), ['shown_as_text']);
+    assert.deepEqual(types('【So $x^2$ grows.【1】'), ['shown_as_text']);
   });
 
   test('what a citation removed from code held is not checked as prose', () => {
